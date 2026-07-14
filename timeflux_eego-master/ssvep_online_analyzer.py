@@ -1,0 +1,203 @@
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+@dataclass
+class SSVEPResult:
+    label: int
+    frequency: float
+    confidence: float
+    features: np.ndarray
+    valid: bool
+    reason: str = ""
+
+
+class OnlineSSVEPAnalyzer:
+    """
+    Continuous online SSVEP analyzer using MetaBCI's filter-bank SCCA.
+
+    MetaBCI's marker-driven online examples classify event-aligned windows.
+    This class applies the same no-training FBSCCA idea to the latest sliding
+    window, which is suitable for a simple real-time viewer before stimulus
+    markers are integrated.
+    """
+
+    def __init__(
+        self,
+        sampling_rate: int,
+        frequencies=None,
+        window_seconds: float = 1.0,#每次识别使用最近1秒脑电数据
+        update_seconds: float = 0.2,#每隔0.2秒更新一次识别结果
+        target_srate: int = 256,#重采样
+        n_harmonics: int = 5,
+        allow_fallback: bool = False,
+    ):
+        self.sampling_rate = int(sampling_rate)
+        self.target_srate = int(min(target_srate, sampling_rate))
+        self.frequencies = np.asarray(
+            frequencies if frequencies is not None else np.arange(8.0, 16.0, 0.4),
+            dtype=np.float64,
+        )
+        self.window_seconds = float(window_seconds)
+        self.update_samples = max(1, int(update_seconds * self.sampling_rate))
+        self.window_samples = max(8, int(self.window_seconds * self.sampling_rate))
+        self.target_samples = max(8, int(self.window_seconds * self.target_srate))
+        self.n_harmonics = int(n_harmonics)
+        self.allow_fallback = bool(allow_fallback)
+        self.buffer: Optional[np.ndarray] = None
+        self.samples_since_prediction = 0
+        self.backend = "metabci_fbscca"
+        self.backend_error = ""
+
+        self.estimator = self._build_estimator()
+
+    def update(self, data_uv) -> Optional[SSVEPResult]:
+        data = np.asarray(data_uv, dtype=np.float64)
+        if data.ndim != 2 or data.shape[0] == 0:
+            return None
+
+        data = data[np.all(np.isfinite(data), axis=1)]
+        if data.size == 0:
+            return None
+
+        if self.buffer is None:
+            self.buffer = data[-self.window_samples:]
+        else:
+            self.buffer = np.vstack((self.buffer, data))[-self.window_samples:]
+
+        self.samples_since_prediction += data.shape[0]
+        if self.buffer.shape[0] < self.window_samples:
+            return SSVEPResult(0, 0.0, 0.0, np.array([]), False, "collecting window")
+        if self.samples_since_prediction < self.update_samples:
+            return None
+
+        self.samples_since_prediction = 0
+        return self._predict(self.buffer)
+
+    def _build_estimator(self):
+        try:
+            from metabci.brainda.algorithms.decomposition.cca import FBSCCA
+            from metabci.brainda.algorithms.decomposition.base import (
+                generate_cca_references,
+                generate_filterbank,
+            )
+        except Exception as exc:
+            if not self.allow_fallback:
+                raise RuntimeError(
+                    "MetaBCI FBSCCA backend is required but could not be imported. "
+                    f"Original import error: {exc}. "
+                    f"Python executable: {sys.executable}. "
+                    "Install/configure MetaBCI and its dependencies, or pass "
+                    "allow_fallback=True to use the local harmonic-power fallback."
+                ) from exc
+            self.backend = "numpy_harmonic_power"
+            self.backend_error = str(exc)
+            return None
+
+        high = min(88.0, self.target_srate / 2.0 - 5.0)
+        passbands = []
+        stopbands = []
+        for low in [6.0, 14.0, 22.0, 30.0, 38.0]:
+            if low + 4.0 >= high:
+                continue
+            passbands.append([low, high])
+            stopbands.append([max(1.0, low - 2.0), min(high + 2.0, self.target_srate / 2.0 - 1.0)])
+
+        if not passbands:
+            raise ValueError("Sampling rate is too low for SSVEP filter-bank analysis")
+
+        filterweights = np.arange(1, len(passbands) + 1, dtype=np.float64) ** (-1.25) + 0.25
+        filterbank = generate_filterbank(passbands, stopbands, self.target_srate)
+        references = generate_cca_references(
+            self.frequencies,
+            srate=self.target_srate,
+            T=self.window_seconds,
+            n_harmonics=self.n_harmonics,
+        )
+        estimator = FBSCCA(
+            filterbank=filterbank,
+            n_components=1,
+            filterweights=filterweights,
+            n_jobs=1,
+        )
+        fit_placeholder = np.zeros((1, 1, self.target_samples), dtype=np.float64)
+        estimator.fit(X=fit_placeholder, Yf=references)
+        return estimator
+
+    def _predict(self, window_uv: np.ndarray) -> SSVEPResult:
+        x = window_uv.T
+        x = x - np.mean(x, axis=-1, keepdims=True)
+        x = x / max(float(np.std(x)), 1e-8)
+
+        if self.sampling_rate != self.target_srate:
+            x = self._resample(x)
+
+        if x.shape[-1] > self.target_samples:
+            x = x[..., -self.target_samples:]
+        elif x.shape[-1] < self.target_samples:
+            pad = self.target_samples - x.shape[-1]
+            x = np.pad(x, ((0, 0), (pad, 0)), mode="edge")
+
+        if self.backend != "metabci_fbscca":
+            return self._predict_harmonic_power(x)
+
+        trial = x[np.newaxis, :, :]
+        features = np.asarray(self.estimator.transform(trial))[0]
+        return self._result_from_features(features)
+
+    def _resample(self, x: np.ndarray) -> np.ndarray:
+        old_n = x.shape[-1]
+        new_n = max(8, int(round(old_n * self.target_srate / self.sampling_rate)))
+        old_t = np.linspace(0.0, 1.0, old_n, endpoint=False)
+        new_t = np.linspace(0.0, 1.0, new_n, endpoint=False)
+        return np.vstack([np.interp(new_t, old_t, channel) for channel in x])
+
+    def _predict_harmonic_power(self, x: np.ndarray) -> SSVEPResult:
+        window = np.hanning(x.shape[-1])
+        spectrum = np.fft.rfft(x * window, axis=-1)
+        freqs = np.fft.rfftfreq(x.shape[-1], d=1.0 / self.target_srate)
+        power = np.mean(np.abs(spectrum) ** 2, axis=0)
+
+        features = []
+        for freq in self.frequencies:
+            score = 0.0
+            for harmonic in range(1, self.n_harmonics + 1):
+                target = freq * harmonic
+                if target >= freqs[-1]:
+                    continue
+                index = int(np.argmin(np.abs(freqs - target)))
+                weight = 1.0 / harmonic
+                score += weight * float(power[index])
+            features.append(score)
+
+        features = np.asarray(features, dtype=np.float64)
+        if np.max(features) > 0:
+            features = features / np.max(features)
+        result = self._result_from_features(features)
+        if self.backend_error:
+            result.reason = f"fallback backend: {self.backend_error}"
+        return result
+
+    def _result_from_features(self, features: np.ndarray) -> SSVEPResult:
+        best_index = int(np.argmax(features))
+        sorted_features = np.sort(features)
+        best = float(sorted_features[-1])
+        second = float(sorted_features[-2]) if sorted_features.size > 1 else 0.0
+        confidence = float(np.clip(best - second, 0.0, 1.0))
+
+        return SSVEPResult(
+            label=best_index + 1,
+            frequency=float(self.frequencies[best_index]),
+            confidence=confidence,
+            features=features,
+            valid=True,
+        )
