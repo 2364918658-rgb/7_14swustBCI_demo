@@ -1,6 +1,6 @@
 # MetaBCI
 
-## Welcome! 
+## Welcome MetaBCI！
 MetaBCI is an open-source platform for non-invasive brain computer interface. The project of MetaBCI is led by Prof. Minpeng Xu from Tianjin University, China. MetaBCI has 3 main parts:
 * brainda: for importing dataset, pre-processing EEG data and implementing EEG decoding algorithms.
 * brainflow: a high speed EEG online data processing framework.
