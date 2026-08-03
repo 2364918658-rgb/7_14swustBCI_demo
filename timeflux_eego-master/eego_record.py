@@ -7,6 +7,18 @@ import eego
 import numpy as np
 
 
+def _channel_name(channel):
+    """Return the SDK channel label when it is exposed by the configuration."""
+    if isinstance(channel, str):
+        return channel.strip()
+
+    for attribute in ("name", "label", "channel_name"):
+        value = getattr(channel, attribute, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return str(channel).strip()
+
+
 class EegoDriver:
     def __init__(
             self,
@@ -63,6 +75,9 @@ class EegoDriver:
             names=bipolar_channels,
             signal_range=bipolar_range,
         )
+        self.reference_channel_names = [
+            _channel_name(channel) for channel in self._ref_config.channels
+        ]
 
         if sampling_rate not in self._amplifier.sampling_rates:
             raise ValueError(f"Unsupported sampling rate {sampling_rate} by {self._amplifier}")
@@ -88,6 +103,13 @@ class EegoDriver:
         self.bip_data_buffer = None
 
         print(f"EEGO amplifier connected {self._amplifier}")
+
+    def close(self):
+        """Release the EEG stream when an online session ends."""
+        stream, self._stream = self._stream, None
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
 
     def get_data(self):
         """
