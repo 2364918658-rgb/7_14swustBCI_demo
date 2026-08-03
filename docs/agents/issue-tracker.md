@@ -1,8 +1,26 @@
-# Issue tracker: Local Markdown
+# Issue tracker: 双轨（本地 Markdown + GitHub Issues）
 
-Issues and specs (you may know a spec as a PRD) for this repo live as markdown files in `.scratch/`.
+本仓库的工单同时存在于两处，内容一致、状态以 GitHub 为准：
 
-## Conventions
+- **本地**：`.scratch/<feature-slug>/`（已被 `.gitignore` 忽略，不入库），供 agent 本地读写
+- **GitHub**：`1656351159/metabci` 的 Issues（fork 已开启 Issues），供用户查看进度与验收
+
+每张本地工单文件头部有 `**GitHub:** <issue URL>` 一行与 GitHub issue 对应；GitHub issue 标题带 `[ch4-NN]` 前缀与本地编号对应。工单完成时两边都要更新状态（GitHub 关闭 issue / 打勾，本地改 Status 行）。
+
+## GitHub 侧约定
+
+- 里程碑 `chapter4-ssvep` 聚合本特性的全部工单，用于看整体进度
+- Triage 标签即 `triage-labels.md` 中的五个标签，已建在 fork 上
+- Blocking 关系写在 issue 正文的 `## Blocked by` 一节，引用 issue 编号（如 `#2`）
+- Spec 不入 GitHub，见本地 `.scratch/chapter4-ssvep/spec.md`
+
+## 分支与合并约定（用户明确要求）
+
+- **平常开发一律在功能分支**（如 `ch4/01-generator`），从 `docs/update-readme` 切出
+- **不直接提交 main**；每个功能分支完成后开 PR 到 `main`
+- **用户验收合格后才合并 PR**；agent 不自行合并
+
+## 本地侧约定
 
 - One feature per directory: `.scratch/<feature-slug>/`
 - The spec is `.scratch/<feature-slug>/spec.md`
@@ -12,11 +30,11 @@ Issues and specs (you may know a spec as a PRD) for this repo live as markdown f
 
 ## When a skill says "publish to the issue tracker"
 
-Create a new file under `.scratch/<feature-slug>/` (creating the directory if needed).
+双写：先写本地文件 `.scratch/<feature-slug>/issues/<NN>-<slug>.md`，再用 `gh issue create --repo 1656351159/metabci` 创建对应 issue（带 `[<feature>-NN]` 标题前缀、对应里程碑与 ready-for-agent 标签），并把 issue URL 回写到本地文件头部。
 
 ## When a skill says "fetch the relevant ticket"
 
-Read the file at the referenced path. The user will normally pass the path or the issue number directly.
+优先读本地文件（路径或编号会由用户给出）；需要状态或验收记录时用 `gh issue view` 查 GitHub 对应 issue。
 
 ## Wayfinding operations
 

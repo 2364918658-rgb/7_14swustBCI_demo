@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues and specs are tracked as local markdown files under `.scratch/<feature-slug>/` in this repo. See `docs/agents/issue-tracker.md`.
+双轨：本地 `.scratch/<feature-slug>/`（gitignored）+ GitHub `1656351159/metabci` Issues（里程碑 `chapter4-ssvep`），状态以 GitHub 为准。分支约定：功能分支开发 → PR 到 `main` → 用户验收后合并。See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
