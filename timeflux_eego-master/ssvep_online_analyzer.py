@@ -1,14 +1,27 @@
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+try:
+    from scipy.signal import filtfilt, iirnotch
+except ImportError:
+    filtfilt = iirnotch = None
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+MNE_HOME = REPO_ROOT / ".mne_home"
+MNE_HOME.mkdir(exist_ok=True)
+os.environ.setdefault("_MNE_FAKE_HOME_DIR", str(MNE_HOME))
+
+MPL_CONFIG_DIR = REPO_ROOT / ".matplotlib"
+MPL_CONFIG_DIR.mkdir(exist_ok=True)
+os.environ.setdefault("MPLCONFIGDIR", str(MPL_CONFIG_DIR))
 
 
 @dataclass
@@ -83,6 +96,11 @@ class OnlineSSVEPAnalyzer:
         self.samples_since_prediction = 0
         return self._predict(self.buffer)
 
+    def reset(self):
+        """Discard pre-stimulus samples before starting a new trial."""
+        self.buffer = None
+        self.samples_since_prediction = 0
+
     def _build_estimator(self):
         try:
             from metabci.brainda.algorithms.decomposition.cca import FBSCCA
@@ -134,7 +152,7 @@ class OnlineSSVEPAnalyzer:
         return estimator
 
     def _predict(self, window_uv: np.ndarray) -> SSVEPResult:
-        x = window_uv.T
+        x = self._remove_powerline(window_uv).T
         x = x - np.mean(x, axis=-1, keepdims=True)
         x = x / max(float(np.std(x)), 1e-8)
 
@@ -153,6 +171,18 @@ class OnlineSSVEPAnalyzer:
         trial = x[np.newaxis, :, :]
         features = np.asarray(self.estimator.transform(trial))[0]
         return self._result_from_features(features)
+
+    def _remove_powerline(self, data: np.ndarray) -> np.ndarray:
+        if filtfilt is None or self.sampling_rate <= 104:
+            return data
+        filtered = np.asarray(data, dtype=np.float64)
+        nyquist = self.sampling_rate / 2.0
+        for frequency in (50.0, 100.0):
+            if frequency >= nyquist - 1.0:
+                continue
+            b, a = iirnotch(frequency, 30.0, fs=self.sampling_rate)
+            filtered = filtfilt(b, a, filtered, axis=0)
+        return filtered
 
     def _resample(self, x: np.ndarray) -> np.ndarray:
         old_n = x.shape[-1]
