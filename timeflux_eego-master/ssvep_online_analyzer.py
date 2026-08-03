@@ -36,10 +36,16 @@ class SSVEPResult:
 
 class OnlineSSVEPAnalyzer:
     """
-    Continuous online SSVEP analyzer using MetaBCI's filter-bank SCCA.
+    Continuous online SSVEP analyzer using MetaBCI's CCA-family algorithms.
+
+    支持两种识别后端（构造参数 backend 切换）：
+    - "scca"（默认）：标准 CCA，复现论文 4.3 节算法。参考信号由刺激频率的
+      基频+二次谐波正余弦组成（generate_cca_references, n_harmonics=2），
+      与多导联脑电做典型相关，取最大相关系数对应的频率。
+    - "fbscca"：滤波器组 SCCA（既有行为，参考信号谐波数由 n_harmonics 控制）。
 
     MetaBCI's marker-driven online examples classify event-aligned windows.
-    This class applies the same no-training FBSCCA idea to the latest sliding
+    This class applies the same no-training CCA idea to the latest sliding
     window, which is suitable for a simple real-time viewer before stimulus
     markers are integrated.
     """
@@ -52,6 +58,7 @@ class OnlineSSVEPAnalyzer:
         update_seconds: float = 0.2,#每隔0.2秒更新一次识别结果
         target_srate: int = 256,#重采样
         n_harmonics: int = 5,
+        backend: str = "scca",#识别后端："scca" 标准CCA（默认）或 "fbscca" 滤波器组CCA
         allow_fallback: bool = False,
     ):
         self.sampling_rate = int(sampling_rate)
@@ -65,10 +72,16 @@ class OnlineSSVEPAnalyzer:
         self.window_samples = max(8, int(self.window_seconds * self.sampling_rate))
         self.target_samples = max(8, int(self.window_seconds * self.target_srate))
         self.n_harmonics = int(n_harmonics)
+        backend = str(backend).lower()
+        if backend not in ("scca", "fbscca"):
+            raise ValueError(
+                f"Unsupported backend: {backend!r}. Expected 'scca' or 'fbscca'."
+            )
+        self.requested_backend = backend
         self.allow_fallback = bool(allow_fallback)
         self.buffer: Optional[np.ndarray] = None
         self.samples_since_prediction = 0
-        self.backend = "metabci_fbscca"
+        self.backend = ""
         self.backend_error = ""
 
         self.estimator = self._build_estimator()
@@ -103,7 +116,7 @@ class OnlineSSVEPAnalyzer:
 
     def _build_estimator(self):
         try:
-            from metabci.brainda.algorithms.decomposition.cca import FBSCCA
+            from metabci.brainda.algorithms.decomposition.cca import FBSCCA, SCCA
             from metabci.brainda.algorithms.decomposition.base import (
                 generate_cca_references,
                 generate_filterbank,
@@ -111,7 +124,7 @@ class OnlineSSVEPAnalyzer:
         except Exception as exc:
             if not self.allow_fallback:
                 raise RuntimeError(
-                    "MetaBCI FBSCCA backend is required but could not be imported. "
+                    "MetaBCI CCA backend is required but could not be imported. "
                     f"Original import error: {exc}. "
                     f"Python executable: {sys.executable}. "
                     "Install/configure MetaBCI and its dependencies, or pass "
@@ -121,6 +134,21 @@ class OnlineSSVEPAnalyzer:
             self.backend_error = str(exc)
             return None
 
+        if self.requested_backend == "scca":
+            # 标准 CCA（论文 4.3 节）：参考信号为基频+二次谐波的正余弦
+            references = generate_cca_references(
+                self.frequencies,
+                srate=self.target_srate,
+                T=self.window_seconds,
+                n_harmonics=2,
+            )
+            estimator = SCCA(n_components=1, n_jobs=1)
+            fit_placeholder = np.zeros((1, 1, self.target_samples), dtype=np.float64)
+            estimator.fit(X=fit_placeholder, Yf=references)
+            self.backend = "metabci_scca"
+            return estimator
+
+        # FBSCCA 路径（既有行为，保持不变）
         high = min(88.0, self.target_srate / 2.0 - 5.0)
         passbands = []
         stopbands = []
@@ -149,6 +177,7 @@ class OnlineSSVEPAnalyzer:
         )
         fit_placeholder = np.zeros((1, 1, self.target_samples), dtype=np.float64)
         estimator.fit(X=fit_placeholder, Yf=references)
+        self.backend = "metabci_fbscca"
         return estimator
 
     def _predict(self, window_uv: np.ndarray) -> SSVEPResult:
@@ -165,9 +194,10 @@ class OnlineSSVEPAnalyzer:
             pad = self.target_samples - x.shape[-1]
             x = np.pad(x, ((0, 0), (pad, 0)), mode="edge")
 
-        if self.backend != "metabci_fbscca":
+        if self.backend == "numpy_harmonic_power":
             return self._predict_harmonic_power(x)
 
+        # metabci_scca 与 metabci_fbscca 的 transform 都返回每个频率的相关系数特征
         trial = x[np.newaxis, :, :]
         features = np.asarray(self.estimator.transform(trial))[0]
         return self._result_from_features(features)
