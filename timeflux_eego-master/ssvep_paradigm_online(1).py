@@ -269,6 +269,9 @@ class SSVEPParadigmWindow(QWidget):
                 window_seconds=SSVEP_WINDOW_SECONDS,
                 update_seconds=SSVEP_UPDATE_SECONDS,
                 allow_fallback=True,
+                # 本流程是既有整数频率范式，固定使用 FBSCCA，
+                # 不受分析器默认后端切换（SCCA）影响
+                backend="fbscca",
             )
             if self.simulate:
                 self.source = SimulatedSource(self.sampling_rate, self._active_frequency)
