@@ -54,6 +54,7 @@ if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer  # noqa: E402
+from eego_source import EegoSource  # noqa: E402
 from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
 
 
@@ -167,28 +168,6 @@ class SimulatedSource:
         return data
 
 
-class EegoSource:
-    """EEGO 放大器数据源（沿用 eego_record.EegoDriver，接口与旧流程一致）。"""
-
-    def __init__(self, sampling_rate, reference_range):
-        from eego_record import EegoDriver
-
-        self.channels = SSVEP_CHANNELS
-        self.driver = EegoDriver(
-            sampling_rate=sampling_rate,
-            reference_channels=SSVEP_CHANNELS,
-            reference_range=reference_range,
-            bipolar_channels=[],
-            buffer_size=max(sampling_rate * 10, 4096),
-        )
-
-    def read(self):
-        eeg_data, _ = self.driver.get_data()
-        if eeg_data is None or eeg_data.shape[0] == 0:
-            return None
-        return eeg_data[:, : len(self.channels)] * 1e6
-
-
 class Ch4FlickerTarget(QWidget):
     """单个闪烁目标块：亮度完全由外部按帧序号设置，自身不做任何计时。"""
 
@@ -270,7 +249,9 @@ class Ch4ParadigmWindow(QWidget):
         simulate=True,
         refresh_rate=None,
         stimulus_seconds=2.0,
-        cue_seconds=0.5,
+        # 默认 0：对齐论文在线实验——提示三角与闪烁同时出现，
+        # 输出周期 = 刺激 2 s + 反馈 0.3 s = 2.3 s
+        cue_seconds=0.0,
         feedback_seconds=0.3,
         trial_order="random",
         backend="scca",
@@ -628,7 +609,7 @@ def main():
         default=2.0,
         help="注视闪烁时长（论文默认 2 s，可切 3 s）",
     )
-    parser.add_argument("--cue-seconds", type=float, default=0.5)
+    parser.add_argument("--cue-seconds", type=float, default=0.0)
     parser.add_argument("--feedback-seconds", type=float, default=0.3)
     parser.add_argument(
         "--trial-order", choices=["random", "sequential"], default="random"
@@ -664,3 +645,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
