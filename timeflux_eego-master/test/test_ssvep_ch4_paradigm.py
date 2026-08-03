@@ -1,0 +1,220 @@
+# -*- coding: utf-8 -*-
+"""采样正弦范式（工单 ch4-04）单元测试。
+
+覆盖内容：
+1. 刷新率实测/校验逻辑：异常值明确报错，不静默假设 60 Hz；
+2. 帧序号推进：刺激段首帧 n=0，逐帧 +1，亮度与工单 01 生成器完全一致；
+3. 时序状态机：cue → stimulus → feedback → cue 按帧计数切换，
+   各阶段帧数 = 时长 × 实测刷新率。
+
+运行方式（仓库根目录）：
+    QT_QPA_PLATFORM=offscreen PYTHONPATH=<worktree> \\
+        .venv/bin/python -m pytest timeflux_eego-master/test/test_ssvep_ch4_paradigm.py
+"""
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+# 保证 import 的是本仓库 timeflux_eego-master 下的范式脚本
+MODULE_DIR = Path(__file__).resolve().parents[1]
+if str(MODULE_DIR) not in sys.path:
+    sys.path.insert(0, str(MODULE_DIR))
+
+from PyQt5.QtWidgets import QApplication  # noqa: E402
+
+from ssvep_ch4_paradigm import (  # noqa: E402
+    CH4_FREQUENCIES,
+    Ch4ParadigmWindow,
+    SimulatedSource,
+    TARGET_SYMBOLS,
+    measure_refresh_rate,
+)
+from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
+
+REFRESH_RATE = 60.0
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    yield app
+
+
+def _make_window(qapp, **kwargs):
+    """构造测试窗口：显式覆盖刷新率，避免依赖具体屏幕环境。"""
+    kwargs.setdefault("refresh_rate", REFRESH_RATE)
+    kwargs.setdefault("simulate", True)
+    return Ch4ParadigmWindow(**kwargs)
+
+
+def _start_paused(window):
+    """启动后立即停掉定时器，改为手动逐帧驱动（测试可控、瞬时完成）。"""
+    window.start()
+    assert window.started, "窗口未能启动（分析器或数据源创建失败）"
+    window.frame_timer.stop()
+    window.data_timer.stop()
+
+
+# ---------------- 1. 刷新率校验 ----------------
+
+
+def test_refresh_rate_override_valid():
+    assert measure_refresh_rate(override=60.0) == 60.0
+    assert measure_refresh_rate(override=144.0) == 144.0
+
+
+@pytest.mark.parametrize("bad_rate", [0.0, -1.0, 29.9, 240.1, 1000.0])
+def test_refresh_rate_invalid_raises(bad_rate):
+    with pytest.raises(RuntimeError, match="刷新率异常"):
+        measure_refresh_rate(override=bad_rate)
+
+
+def test_refresh_rate_screen_missing_raises():
+    # screen 显式给 None 且拿不到主屏时应明确报错；
+    # offscreen 平台下主屏存在，这里直接传一个 refreshRate 返回 0 的假屏幕
+    class FakeScreen:
+        def refreshRate(self):
+            return 0.0
+
+    with pytest.raises(RuntimeError, match="刷新率异常"):
+        measure_refresh_rate(screen=FakeScreen())
+
+
+def test_window_uses_measured_refresh_rate(qapp):
+    window = _make_window(qapp, refresh_rate=120.0)
+    assert window.refresh_rate == 120.0
+    # 2 s 刺激 @120 Hz -> 240 帧；0.3 s 反馈 -> 36 帧
+    assert window.stimulus_frames == 240
+    assert window.feedback_frames == 36
+
+
+# ---------------- 2. 帧序号推进与亮度来源 ----------------
+
+
+def test_frame_index_and_brightness_follow_generator(qapp):
+    window = _make_window(qapp, stimulus_seconds=2.0, cue_seconds=0.5)
+    _start_paused(window)
+
+    assert window.phase == "cue"
+    # 走完 cue 段（0.5 s * 60 Hz = 30 帧）进入刺激段
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    assert window.phase == "stimulus"
+
+    # 逐帧检查：帧序号 n 与每个目标亮度必须和生成器输出完全一致
+    for expected_n in range(5):
+        window._on_frame()
+        assert window.frame_n == expected_n
+        for target in window.targets:
+            expected = float(
+                sampled_sinusoid_value(
+                    target.frequency, 0.0, expected_n, REFRESH_RATE
+                )
+            )
+            assert target.brightness == pytest.approx(expected, abs=1e-12)
+    window.stop()
+
+
+def test_frame_index_resets_each_trial(qapp):
+    window = _make_window(qapp, stimulus_seconds=2.0)
+    _start_paused(window)
+    # cue -> stimulus
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    for _ in range(10):
+        window._on_frame()
+    assert window.frame_n == 9
+    # 走完刺激段 -> feedback -> 下一 trial cue -> stimulus，n 重新从 0 开始
+    for _ in range(window.stimulus_frames - 10):
+        window._on_frame()
+    assert window.phase == "feedback"
+    for _ in range(window.feedback_frames):
+        window._on_frame()
+    assert window.phase == "cue"
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    assert window.phase == "stimulus"
+    window._on_frame()
+    assert window.frame_n == 0
+    window.stop()
+
+
+# ---------------- 3. 时序状态机 ----------------
+
+
+def test_state_machine_durations_and_trial_count(qapp):
+    window = _make_window(
+        qapp,
+        stimulus_seconds=2.0,
+        cue_seconds=0.5,
+        feedback_seconds=0.3,
+        trial_order="sequential",
+    )
+    _start_paused(window)
+
+    # 完整走完两个 trial，核对阶段切换帧数与 trial 计数
+    for trial in range(1, 3):
+        assert window.phase == "cue"
+        # 顺序模式下目标依次为 1, 2, ...
+        assert window.current_target == trial
+        for _ in range(window.cue_frames):
+            window._on_frame()
+        assert window.phase == "stimulus"
+        for _ in range(window.stimulus_frames):
+            window._on_frame()
+        assert window.phase == "feedback"
+        assert window.total_trials == trial
+        for _ in range(window.feedback_frames):
+            window._on_frame()
+    assert window.phase == "cue"
+    assert window.current_target == 3  # 顺序推进到下一个目标
+    window.stop()
+
+
+def test_stimulus_seconds_switchable_to_3s(qapp):
+    window = _make_window(qapp, stimulus_seconds=3.0)
+    _start_paused(window)
+    # 3 s @60 Hz -> 180 帧；识别窗长与刺激时长联动
+    assert window.stimulus_frames == 180
+    assert window.analyzer.window_seconds == pytest.approx(3.0)
+    window.stop()
+
+
+# ---------------- 4. 模拟源基本性质 ----------------
+
+
+def test_simulated_source_shapes_and_continuity():
+    source = SimulatedSource(sampling_rate=1000, target_frequency_getter=lambda: 8.0)
+    import time
+
+    assert source.read() is None  # 首次调用只建立时间基准
+    time.sleep(0.05)
+    data = source.read()
+    assert data is not None
+    assert data.ndim == 2
+    assert data.shape[1] == 9  # 9 导
+    # 采样点数与墙钟时长 x 采样率一致（定时器粒度有限，允许 ±20% 误差）
+    assert abs(data.shape[0] - 50) <= 10
+    # 无目标频率时只输出噪声
+    quiet = SimulatedSource(1000, lambda: None)
+    quiet.read()
+    time.sleep(0.02)
+    noise = quiet.read()
+    assert noise is not None and noise.shape[1] == 9
+
+
+def test_target_config_matches_paper():
+    # 8 目标：8.0~9.4 Hz、0.2 Hz 间隔，符号 A~H
+    assert len(CH4_FREQUENCIES) == 8
+    assert CH4_FREQUENCIES[0] == pytest.approx(8.0)
+    assert CH4_FREQUENCIES[-1] == pytest.approx(9.4)
+    assert np.allclose(np.diff(CH4_FREQUENCIES), 0.2)
+    assert TARGET_SYMBOLS == list("ABCDEFGH")
