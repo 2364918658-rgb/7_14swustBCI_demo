@@ -13,9 +13,9 @@
 3. 刷新率 R 启动时从 QScreen 实测；读不到或明显异常（<30 或 >240 Hz）
    时明确报错，不静默假设 60 Hz（可用 --refresh-rate 显式覆盖，供无头
    测试或特殊环境使用，覆盖值同样接受范围校验）；
-4. trial 时序对齐论文：提示（cue，黄色三角标记目标）→ 注视闪烁 2 s
-   （--stimulus-seconds 可切 3 s）→ 0.3 s 反馈。每个 trial 在刺激段结束
-   时输出一个识别结果，即每 2 s 刺激 + 0.3 s 反馈产生一次输出；
+4. trial 时序对齐论文：提示（cue，黄色三角标记目标，默认 1 s，兼作
+   注视转移与眼部缓冲）→ 注视闪烁 2 s（--stimulus-seconds 可切 3 s）
+   → 0.3 s 反馈。每个 trial 在刺激段结束时输出一个识别结果；
 5. 识别使用 OnlineSSVEPAnalyzer 的 SCCA 后端（标准 CCA，基频+二次谐波
    参考信号），识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）。trial 结束
    时取窗尾数据的最后一次判定结果，不做滑动投票；
@@ -30,8 +30,18 @@ import sys
 import time
 from pathlib import Path
 
+# eego SDK 必须先于 PyQt5 完成加载：实测先加载 Qt5 DLL 再加载
+# eego.glue（C 扩展）会触发 access violation（0x8001010d）直接闪退，
+# 顺序反过来则正常。务必保持本 import 在所有 PyQt5 import 之前。
+# eego.glue 只在 Windows 实机环境编译存在；其他平台（如 Mac 开发机）
+# 没有该扩展，静默跳过——模拟源路径不依赖它。
+try:
+    import eego_record  # noqa: F401
+except Exception:
+    eego_record = None
+
 import numpy as np
-from PyQt5.QtCore import QPoint, Qt, QTimer
+from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QGuiApplication, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -240,7 +250,17 @@ class Ch4ParadigmWindow(QWidget):
     时序状态机完全按帧计数驱动（渲染定时器间隔 = 1000/R ms）：
     cue（cue_frames 帧）→ stimulus（stimulus_frames 帧）→
     feedback（feedback_frames 帧）→ 下一个 cue。
+
+    运行模式（术语见 CONTEXT.md）：
+    - 独立模式：自己创建 SimulatedSource / EegoSource（顶栏控件可编辑）。
+    - 宿主模式：传入 external_source（viewer 的数据分接），顶栏采集
+      参数控件置灰只读；external_simulated=True 时挂"识别率无意义"提示。
     """
+
+    # 范式事件（{"event": 阶段, "target": 1~8, "frequency_hz": float}，
+    # 以及 {"event": "trial_result", ...}），供宿主写入 paradigm_label
+    event_occurred = pyqtSignal(object)
+    window_closed = pyqtSignal()
 
     def __init__(
         self,
@@ -249,22 +269,28 @@ class Ch4ParadigmWindow(QWidget):
         simulate=True,
         refresh_rate=None,
         stimulus_seconds=2.0,
-        # 默认 0：对齐论文在线实验——提示三角与闪烁同时出现，
-        # 输出周期 = 刺激 2 s + 反馈 0.3 s = 2.3 s
-        cue_seconds=0.0,
+        # 默认 1 s：cue 段承担「注视转移 + 眼部缓冲」功能（2026-08-04 与
+        # 用户确认的实机决策）。论文 cue 本来就是提示期，延长属论文内手段；
+        # 输出周期 = cue 1 s + 刺激 2 s + 反馈 0.3 s = 3.3 s
+        cue_seconds=1.0,
         feedback_seconds=0.3,
         trial_order="random",
         backend="scca",
         max_trials=None,
         on_trial_result=None,
+        external_source=None,
+        external_simulated=False,
     ):
         super().__init__()
-        self.setWindowTitle("SSVEP Ch4 Sampled-Sinusoid Paradigm")
+        self.setWindowTitle("SSVEP 第4章 采样正弦编码范式")
         self.resize(1280, 820)
 
         self.sampling_rate = int(sampling_rate)
         self.reference_range = int(reference_range)
         self.simulate = bool(simulate)
+        # 宿主模式：数据源由 viewer 采集流分接而来，本窗口不创建/不关闭
+        self.external_source = external_source
+        self.external_simulated = bool(external_simulated)
         # 启动即实测刷新率；异常时 measure_refresh_rate 直接抛 RuntimeError
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
         self.stimulus_seconds = float(stimulus_seconds)
@@ -322,14 +348,14 @@ class Ch4ParadigmWindow(QWidget):
         self.setStyleSheet("background:#030305; color:#f4f4f5;")
 
         top = QHBoxLayout()
-        self.output_label = QLabel("Output: >")
+        self.output_label = QLabel("输出：>")
         self.output_label.setFont(QFont("Consolas", 16, QFont.Weight.Bold))
         self.output_label.setMinimumWidth(180)
-        self.phase_label = QLabel("Phase: idle")
+        self.phase_label = QLabel("阶段：待机")
         self.phase_label.setFont(QFont("Microsoft YaHei", 15, QFont.Weight.Bold))
-        self.result_label = QLabel("Result: --")
+        self.result_label = QLabel("结果：--")
         self.result_label.setFont(QFont("Microsoft YaHei", 13))
-        self.accuracy_label = QLabel("Accuracy: --")
+        self.accuracy_label = QLabel("正确率：--")
         self.accuracy_label.setFont(QFont("Microsoft YaHei", 12))
         self.refresh_label = QLabel(f"R={self.refresh_rate:.1f} Hz")
         self.refresh_label.setFont(QFont("Microsoft YaHei", 12))
@@ -343,12 +369,23 @@ class Ch4ParadigmWindow(QWidget):
         self.range_box.addItems(["1", "4", "8"])
         self.range_box.setCurrentText(str(self.reference_range))
 
-        self.simulate_box = QCheckBox("Sim")
+        self.simulate_box = QCheckBox("模拟源")
         self.simulate_box.setChecked(self.simulate)
 
-        self.start_button = QPushButton("Start")
+        if self.external_source is not None:
+            # 宿主模式：采集参数由 viewer 侧决定，置灰只读展示实际值
+            self.simulate_box.setChecked(self.external_simulated)
+            for widget, name in (
+                (self.srate_box, "采样率"),
+                (self.range_box, "量程"),
+                (self.simulate_box, "模拟源"),
+            ):
+                widget.setEnabled(False)
+                widget.setToolTip(f"{name}由 viewer 采集决定，此处只读")
+
+        self.start_button = QPushButton("开始")
         self.start_button.clicked.connect(self.start)
-        self.stop_button = QPushButton("Stop")
+        self.stop_button = QPushButton("停止")
         self.stop_button.clicked.connect(self.stop)
 
         top.addWidget(self.output_label, 2)
@@ -357,11 +394,19 @@ class Ch4ParadigmWindow(QWidget):
         top.addWidget(self.accuracy_label, 1)
         top.addWidget(self.refresh_label, 1)
         top.addStretch(1)
-        top.addWidget(QLabel("Srate"))
+        top.addWidget(QLabel("采样率"))
         top.addWidget(self.srate_box)
-        top.addWidget(QLabel("Range"))
+        top.addWidget(QLabel("量程"))
         top.addWidget(self.range_box)
         top.addWidget(self.simulate_box)
+        if self.external_source is not None and self.external_simulated:
+            sim_hint = QLabel("模拟随机数据，识别率无意义")
+            sim_hint.setStyleSheet("color:#e3b341;")
+            sim_hint.setToolTip(
+                "viewer 的模拟源是随机噪声，不知道 cue 目标，"
+                "此路径仅用于验证界面与数据链路"
+            )
+            top.addWidget(sim_hint)
         top.addWidget(self.start_button)
         top.addWidget(self.stop_button)
         root.addLayout(top)
@@ -403,14 +448,17 @@ class Ch4ParadigmWindow(QWidget):
                 backend=self.backend,
                 allow_fallback=False,
             )
-            if self.simulate:
+            if self.external_source is not None:
+                # 宿主模式：吃 viewer 采集流的数据分接，不开自己的数据源
+                self.source = self.external_source
+            elif self.simulate:
                 self.source = SimulatedSource(
                     self.sampling_rate, self._active_cue_frequency
                 )
             else:
                 self.source = EegoSource(self.sampling_rate, self.reference_range)
         except Exception as exc:
-            QMessageBox.critical(self, "Start failed", str(exc))
+            QMessageBox.critical(self, "启动失败", str(exc))
             self.source = None
             self.analyzer = None
             return
@@ -420,9 +468,9 @@ class Ch4ParadigmWindow(QWidget):
         self.correct_trials = 0
         self.output_symbols = ""
         self._sequential_next = 0
-        self.result_label.setText("Result: collecting")
-        self.accuracy_label.setText("Accuracy: --")
-        self.output_label.setText("Output: >")
+        self.result_label.setText("结果：数据积累中")
+        self.accuracy_label.setText("正确率：--")
+        self.output_label.setText("输出：>")
         self.frame_timer.start(self._frame_interval_ms)
         self.data_timer.start(25)
         self._enter_cue()
@@ -435,8 +483,8 @@ class Ch4ParadigmWindow(QWidget):
         self.analyzer = None
         self.current_target = None
         self.phase = "idle"
-        self.phase_label.setText("Phase: stopped")
-        self.result_label.setText("Result: --")
+        self.phase_label.setText("阶段：已停止")
+        self.result_label.setText("结果：--")
         for target in self.targets:
             target.set_cued(False)
             target.set_active(False)
@@ -449,6 +497,20 @@ class Ch4ParadigmWindow(QWidget):
             return self._sequential_next
         return random.randint(1, len(self.frequencies))
 
+    def _emit_phase_event(self, phase):
+        """向宿主广播范式事件（供 viewer 写 paradigm_label / events.csv）。"""
+        self.event_occurred.emit(
+            {
+                "event": phase,
+                "target": self.current_target or "",
+                "frequency_hz": (
+                    float(self.frequencies[self.current_target - 1])
+                    if self.current_target is not None
+                    else ""
+                ),
+            }
+        )
+
     def _enter_cue(self):
         if not self.started:
             return
@@ -459,11 +521,12 @@ class Ch4ParadigmWindow(QWidget):
         symbol = TARGET_SYMBOLS[self.current_target - 1]
         frequency = self.frequencies[self.current_target - 1]
         self.phase_label.setText(
-            f"Phase: cue | look at {symbol} ({frequency:.1f} Hz)"
+            f"阶段：提示 | 请看 {symbol}（{frequency:.1f} Hz）"
         )
         for index, target in enumerate(self.targets, start=1):
             target.set_cued(index == self.current_target)
             target.set_active(False)
+        self._emit_phase_event("cue")
 
     def _enter_stimulus(self):
         self.phase = "stimulus"
@@ -477,11 +540,12 @@ class Ch4ParadigmWindow(QWidget):
         symbol = TARGET_SYMBOLS[self.current_target - 1]
         frequency = self.frequencies[self.current_target - 1]
         self.phase_label.setText(
-            f"Phase: stimulus | look at {symbol} ({frequency:.1f} Hz)"
+            f"阶段：刺激 | 请看 {symbol}（{frequency:.1f} Hz）"
         )
         for index, target in enumerate(self.targets, start=1):
             target.set_cued(index == self.current_target)
             target.set_active(True)
+        self._emit_phase_event("stimulus")
 
     def _enter_feedback(self):
         self._finish_trial()
@@ -489,6 +553,7 @@ class Ch4ParadigmWindow(QWidget):
         self._phase_frame = 0
         for target in self.targets:
             target.set_active(False)
+        self._emit_phase_event("feedback")
 
     def _on_frame(self):
         """渲染定时器 tick：每 tick 对应一帧，相位只由帧序号推进。"""
@@ -532,13 +597,13 @@ class Ch4ParadigmWindow(QWidget):
         if result is None:
             return
         if not result.valid:
-            self.result_label.setText("Result: collecting")
+            self.result_label.setText("结果：数据积累中")
             return
 
         symbol = TARGET_SYMBOLS[result.label - 1]
         self.result_label.setText(
-            f"Result: {symbol} | {result.frequency:.1f} Hz "
-            f"conf {result.confidence:.2f}"
+            f"结果：{symbol} | {result.frequency:.1f} Hz "
+            f"置信度 {result.confidence:.2f}"
         )
         if self.phase == "stimulus":
             # 刺激段内保留最近一次判定，trial 结束即取窗尾数据判定结果
@@ -560,20 +625,19 @@ class Ch4ParadigmWindow(QWidget):
                 self.correct_trials += 1
                 QApplication.beep()  # 识别正确发声反馈
             self.output_symbols += predicted_symbol
-            self.output_label.setText(f"Output: >{self.output_symbols}")
+            self.output_label.setText(f"输出：>{self.output_symbols}")
             self.phase_label.setText(
-                f"Phase: feedback | target {target_symbol}, "
-                f"result {predicted_symbol}"
+                f"阶段：反馈 | 目标 {target_symbol}，识别 {predicted_symbol}"
             )
         else:
             correct = False
             self.phase_label.setText(
-                f"Phase: feedback | target {target_symbol}, no valid result"
+                f"阶段：反馈 | 目标 {target_symbol}，无有效识别"
             )
 
         accuracy = 100.0 * self.correct_trials / max(self.total_trials, 1)
         self.accuracy_label.setText(
-            f"Accuracy: {self.correct_trials}/{self.total_trials} ({accuracy:.1f}%)"
+            f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
         )
 
         if self.on_trial_result is not None:
@@ -586,8 +650,23 @@ class Ch4ParadigmWindow(QWidget):
                 }
             )
 
+        self.event_occurred.emit(
+            {
+                "event": "trial_result",
+                "target": target_label,
+                "frequency_hz": float(self.frequencies[target_label - 1]),
+                "prediction": predicted_label or "",
+                "correct": int(correct),
+            }
+        )
+
         if self.max_trials is not None and self.total_trials >= self.max_trials:
             self.stop()
+
+    def closeEvent(self, event):
+        self.stop()
+        self.window_closed.emit()
+        event.accept()
 
 
 def main():
@@ -609,7 +688,7 @@ def main():
         default=2.0,
         help="注视闪烁时长（论文默认 2 s，可切 3 s）",
     )
-    parser.add_argument("--cue-seconds", type=float, default=0.0)
+    parser.add_argument("--cue-seconds", type=float, default=1.0)
     parser.add_argument("--feedback-seconds", type=float, default=0.3)
     parser.add_argument(
         "--trial-order", choices=["random", "sequential"], default="random"
