@@ -1503,7 +1503,7 @@ class EEGRecorder:
         self.output_directory = Path(base_directory) / f"eego_recording_{timestamp}"
         self.output_directory.mkdir(parents=True, exist_ok=False)
         self.csv_path = self.output_directory / "eeg.csv"
-        self.event_path = self.output_directory / "events.csv"
+        self.eeglab_csv_path = self.output_directory / "eeglab_data.csv"
         self.metadata_path = self.output_directory / "metadata.json"
         self.channels = list(channels)
         self.sampling_rate = int(sampling_rate)
@@ -1512,7 +1512,6 @@ class EEGRecorder:
         self.samples_written = 0
         self.dropped_chunks = 0
         self.dropped_samples = 0
-        self.dropped_events = 0
         self.error = None
         self.label_lock = threading.Lock()
         self.current_label = PARADIGM_LABEL_CODES["none"]
@@ -1524,7 +1523,8 @@ class EEGRecorder:
             {
                 "format": "eego EEG CSV",
                 "data_file": self.csv_path.name,
-                "event_file": self.event_path.name,
+                "eeglab_data_file": self.eeglab_csv_path.name,
+                "eeglab_data_layout": "samples_by_rows_channels_by_columns_no_header",
                 "units": "uV",
                 "channels": self.channels + [PARADIGM_LABEL_CHANNEL],
                 "physical_channels": self.channels,
@@ -1540,6 +1540,12 @@ class EEGRecorder:
                     },
                 },
                 "sampling_rate_hz": self.sampling_rate,
+                "eeglab_import": {
+                    "data_format": "ASCII text file",
+                    "number_of_channels": len(self.channels) + 1,
+                    "event_channel_index": len(self.channels) + 1,
+                    "time_points_per_epoch": 0,
+                },
                 "started_at": self.started_at.isoformat(timespec="seconds"),
                 "recording_status": "recording",
             }
@@ -1559,22 +1565,12 @@ class EEGRecorder:
             samples = np.asarray(data, dtype=np.float64).copy()
             with self.label_lock:
                 label = int(self.current_label)
-            self.queue.put_nowait(("data", samples, label))
+            self.queue.put_nowait((samples, label))
             self.samples_enqueued += int(samples.shape[0])
             return True
         except queue.Full:
             self.dropped_chunks += 1
             self.dropped_samples += int(data.shape[0])
-            return False
-
-    def record_event(self, event):
-        if self.error is not None:
-            return False
-        try:
-            self.queue.put_nowait(("event", dict(event)))
-            return True
-        except queue.Full:
-            self.dropped_events += 1
             return False
 
     def current_sample_index(self):
@@ -1589,29 +1585,11 @@ class EEGRecorder:
         with self.label_lock:
             self.current_label = int(label_code)
 
-    def record_boundary_event(self, event_name):
-        """Record a boundary using the same sample clock as eeg.csv."""
-        sample_index = self.current_sample_index()
-        return self.record_event(
-            {
-                "elapsed_seconds": sample_index / self.sampling_rate,
-                "sample_index": sample_index,
-                "event": event_name,
-                "target": "",
-                "frequency_hz": "",
-                "prediction": "",
-                "correct": "",
-                "label_code": self.current_label,
-            }
-        )
-
     def set_label_for_event(self, event):
         """Set the label for samples acquired after this paradigm event."""
         label = paradigm_label_code(event)
         with self.label_lock:
             self.current_label = label
-            sample_index = int(self.samples_enqueued)
-        return sample_index, label
 
     def stop(self):
         if self.thread.is_alive():
@@ -1632,48 +1610,20 @@ class EEGRecorder:
 
     def _write_loop(self):
         try:
-            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.event_path.open(
+            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.eeglab_csv_path.open(
                 "w", newline="", encoding="utf-8"
-            ) as event_stream:
+            ) as eeglab_stream:
                 writer = csv.writer(stream)
-                event_writer = csv.writer(event_stream)
+                eeglab_writer = csv.writer(eeglab_stream)
                 writer.writerow(
                     ["sample_index", "time_s", *self.channels, PARADIGM_LABEL_CHANNEL]
-                )
-                event_writer.writerow(
-                    [
-                        "elapsed_seconds",
-                        "sample_index",
-                        "event",
-                        "target",
-                        "frequency_hz",
-                        "prediction",
-                        "correct",
-                        "label_code",
-                    ]
                 )
                 while True:
                     item = self.queue.get()
                     if item is self.stop_token:
                         break
-                    kind, payload, *extra = item
-                    if kind == "event":
-                        event_writer.writerow(
-                            [
-                                payload.get("elapsed_seconds", ""),
-                                payload.get("sample_index", ""),
-                                payload.get("event", ""),
-                                payload.get("target", ""),
-                                payload.get("frequency_hz", ""),
-                                payload.get("prediction", ""),
-                                payload.get("correct", ""),
-                                payload.get("label_code", ""),
-                            ]
-                        )
-                        event_stream.flush()
-                        continue
-                    data = payload
-                    label = int(extra[0]) if extra else PARADIGM_LABEL_CODES["none"]
+                    data, label = item
+                    label = int(label)
                     start_index = self.samples_written
                     for offset, row in enumerate(data):
                         sample_index = start_index + offset
@@ -1685,8 +1635,10 @@ class EEGRecorder:
                                 label,
                             ]
                         )
+                        eeglab_writer.writerow([*row, label])
                     self.samples_written += data.shape[0]
                     stream.flush()
+                    eeglab_stream.flush()
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -1698,7 +1650,6 @@ class EEGRecorder:
                     "duration_seconds": self.samples_written / self.sampling_rate,
                     "dropped_chunks": self.dropped_chunks,
                     "dropped_samples": self.dropped_samples,
-                    "dropped_events": self.dropped_events,
                     "recording_status": "failed" if self.error else "completed",
                     "error": self.error,
                 }
@@ -2729,7 +2680,6 @@ class ViewerPage(QWidget):
                 self._record_data,
                 Qt.DirectConnection,
             )
-            recorder.record_boundary_event("recording_start")
         except Exception as exc:
             if self.recorder is not None:
                 self.recorder.stop()
@@ -2758,7 +2708,6 @@ class ViewerPage(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
-        recorder.record_boundary_event("recording_stop")
         summary = recorder.stop()
         self.record_button.setText("记录")
         if summary["error"]:
@@ -2889,11 +2838,7 @@ class ViewerPage(QWidget):
         self.current_label_code = paradigm_label_code(payload)
         if self.recorder is None:
             return
-        payload["sample_index"], payload["label_code"] = (
-            self.recorder.set_label_for_event(payload)
-        )
-        payload["elapsed_seconds"] = payload["sample_index"] / self.recorder.sampling_rate
-        self.recorder.record_event(payload)
+        self.recorder.set_label_for_event(payload)
 
     def _close_paradigm_window(self):
         window, self.paradigm_window = self.paradigm_window, None
