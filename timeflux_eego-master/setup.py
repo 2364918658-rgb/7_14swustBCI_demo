@@ -105,12 +105,10 @@ class BuildExt(build_ext):
 requirements = [
     'pybind11>=2.2',
     'numpy',
+    'scipy',
     'frozendict',
     'timeflux @ git+https://github.com/timeflux/timeflux#egg=timeflux',
 ]
-setup_requirements = ['pytest-runner', ]
-test_requirements = ['pytest', ]
-
 setup(
     author='Timeflux',
     author_email='',
@@ -130,9 +128,6 @@ setup(
     packages=find_packages(exclude=['doc', 'test']),
     ext_modules=ext_modules,
     cmdclass={'build_ext': BuildExt},
-    setup_requires=setup_requirements,
-    test_suite='tests',
-    tests_require=test_requirements,
     url='https://github.com/timeflux/timeflux_eego',
     version=__version__,
     zip_safe=False,

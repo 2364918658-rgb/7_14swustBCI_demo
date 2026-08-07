@@ -1,0 +1,4 @@
+# Required to run eego_online_viewer.py in simulated or hardware mode.
+numpy
+scipy
+PyQt5

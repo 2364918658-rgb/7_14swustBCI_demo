@@ -19,8 +19,11 @@ except ImportError:
     cv2 = None
 try:
     from scipy.signal import butter, iirnotch, sosfilt, sosfilt_zi, tf2sos
-except ImportError:
-    butter = iirnotch = sosfilt = sosfilt_zi = tf2sos = None
+except ImportError as exc:
+    raise ImportError(
+        "SciPy 是 eego GUI 和 EEGLAB .set 导出的必需依赖。"
+        "请运行: python -m pip install -r requirements-viewer.txt"
+    ) from exc
 
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
@@ -50,6 +53,12 @@ from PyQt5.QtWidgets import (
 )
 
 from attention_estimator import SingleChannelAttentionEstimator
+from eeglab_set_exporter import (
+    EEGLAB_FDT_FILENAME,
+    EEGLAB_SET_FILENAME,
+    write_eeglab_samples,
+    write_eeglab_set,
+)
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer
 
 CHANNELS_64 = [
@@ -1503,7 +1512,8 @@ class EEGRecorder:
         self.output_directory = Path(base_directory) / f"eego_recording_{timestamp}"
         self.output_directory.mkdir(parents=True, exist_ok=False)
         self.csv_path = self.output_directory / "eeg.csv"
-        self.eeglab_csv_path = self.output_directory / "eeglab_data.csv"
+        self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
+        self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
         self.metadata_path = self.output_directory / "metadata.json"
         self.channels = list(channels)
         self.sampling_rate = int(sampling_rate)
@@ -1518,13 +1528,18 @@ class EEGRecorder:
         self.samples_enqueued = 0
         self.started_at = datetime.now().astimezone()
         self.ended_at = None
+        self.eeglab_events = []
         self.metadata = dict(metadata)
         self.metadata.update(
             {
-                "format": "eego EEG CSV",
+                "format": "eego EEG recording with EEGLAB dataset",
                 "data_file": self.csv_path.name,
-                "eeglab_data_file": self.eeglab_csv_path.name,
-                "eeglab_data_layout": "samples_by_rows_channels_by_columns_no_header",
+                "eeglab_data_file": self.eeglab_set_path.name,
+                "eeglab_set_file": self.eeglab_set_path.name,
+                "eeglab_fdt_file": self.eeglab_fdt_path.name,
+                "eeglab_storage": "two_files_set_header_and_float32_fdt_data",
+                "eeglab_data_layout": "channels_by_samples_when_loaded_in_eeglab",
+                "eeglab_data_precision": "float32_little_endian",
                 "units": "uV",
                 "channels": self.channels + [PARADIGM_LABEL_CHANNEL],
                 "physical_channels": self.channels,
@@ -1541,10 +1556,11 @@ class EEGRecorder:
                 },
                 "sampling_rate_hz": self.sampling_rate,
                 "eeglab_import": {
-                    "data_format": "ASCII text file",
-                    "number_of_channels": len(self.channels) + 1,
-                    "event_channel_index": len(self.channels) + 1,
-                    "time_points_per_epoch": 0,
+                    "data_format": "EEGLAB .set dataset",
+                    "open_method": "File > Load existing dataset",
+                    "number_of_channels": len(self.channels),
+                    "continuous_data": True,
+                    "label_storage": "EEG.event (not an EEG channel)",
                 },
                 "started_at": self.started_at.isoformat(timespec="seconds"),
                 "recording_status": "recording",
@@ -1610,14 +1626,15 @@ class EEGRecorder:
 
     def _write_loop(self):
         try:
-            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.eeglab_csv_path.open(
-                "w", newline="", encoding="utf-8"
+            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.eeglab_fdt_path.open(
+                "wb"
             ) as eeglab_stream:
                 writer = csv.writer(stream)
-                eeglab_writer = csv.writer(eeglab_stream)
                 writer.writerow(
                     ["sample_index", "time_s", *self.channels, PARADIGM_LABEL_CHANNEL]
                 )
+                previous_label = PARADIGM_LABEL_CODES["none"]
+                active_event = None
                 while True:
                     item = self.queue.get()
                     if item is self.stop_token:
@@ -1625,6 +1642,20 @@ class EEGRecorder:
                     data, label = item
                     label = int(label)
                     start_index = self.samples_written
+                    if label != previous_label:
+                        if active_event is not None:
+                            active_event["duration"] = start_index - (
+                                int(active_event["latency"]) - 1
+                            )
+                            active_event = None
+                        if label != PARADIGM_LABEL_CODES["none"]:
+                            active_event = {
+                                "type": label,
+                                "latency": start_index + 1,
+                                "duration": 0,
+                            }
+                            self.eeglab_events.append(active_event)
+                        previous_label = label
                     for offset, row in enumerate(data):
                         sample_index = start_index + offset
                         writer.writerow(
@@ -1635,14 +1666,30 @@ class EEGRecorder:
                                 label,
                             ]
                         )
-                        eeglab_writer.writerow([*row, label])
+                    write_eeglab_samples(eeglab_stream, data, len(self.channels))
                     self.samples_written += data.shape[0]
                     stream.flush()
                     eeglab_stream.flush()
+                if active_event is not None:
+                    active_event["duration"] = self.samples_written - (
+                        int(active_event["latency"]) - 1
+                    )
         except Exception as exc:
             self.error = str(exc)
         finally:
             self.ended_at = datetime.now().astimezone()
+            if self.error is None:
+                try:
+                    write_eeglab_set(
+                        self.eeglab_set_path,
+                        self.eeglab_fdt_path,
+                        self.channels,
+                        self.sampling_rate,
+                        self.samples_written,
+                        self.eeglab_events,
+                    )
+                except Exception as exc:
+                    self.error = str(exc)
             self.metadata.update(
                 {
                     "ended_at": self.ended_at.isoformat(timespec="seconds"),
@@ -1650,6 +1697,7 @@ class EEGRecorder:
                     "duration_seconds": self.samples_written / self.sampling_rate,
                     "dropped_chunks": self.dropped_chunks,
                     "dropped_samples": self.dropped_samples,
+                    "eeglab_event_count": len(self.eeglab_events),
                     "recording_status": "failed" if self.error else "completed",
                     "error": self.error,
                 }
