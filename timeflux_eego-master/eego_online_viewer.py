@@ -28,8 +28,11 @@ except ImportError:
     cv2 = None
 try:
     from scipy.signal import butter, iirnotch, sosfilt, sosfilt_zi, tf2sos
-except ImportError:
-    butter = iirnotch = sosfilt = sosfilt_zi = tf2sos = None
+except ImportError as exc:
+    raise ImportError(
+        "SciPy 是 eego GUI 和 EEGLAB .set 导出的必需依赖。"
+        "请运行: python -m pip install -r requirements-viewer.txt"
+    ) from exc
 
 from eeglab_set_exporter import (
     EEGLAB_FDT_FILENAME,
@@ -66,6 +69,12 @@ from PyQt5.QtWidgets import (
 )
 
 from attention_estimator import SingleChannelAttentionEstimator
+from eeglab_set_exporter import (
+    EEGLAB_FDT_FILENAME,
+    EEGLAB_SET_FILENAME,
+    write_eeglab_samples,
+    write_eeglab_set,
+)
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer
 from eego_source import CHANNELS_64, resolve_channel_indices
 from ssvep_ch4_paradigm import Ch4ParadigmWindow
@@ -1540,7 +1549,8 @@ class EEGRecorder:
         self.output_directory = Path(base_directory) / f"eego_recording_{timestamp}"
         self.output_directory.mkdir(parents=True, exist_ok=False)
         self.csv_path = self.output_directory / "eeg.csv"
-        self.event_path = self.output_directory / "events.csv"
+        self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
+        self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
         self.metadata_path = self.output_directory / "metadata.json"
         self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
         self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
@@ -1551,7 +1561,6 @@ class EEGRecorder:
         self.samples_written = 0
         self.dropped_chunks = 0
         self.dropped_samples = 0
-        self.dropped_events = 0
         self.error = None
         self.eeglab_error = None
         self.eeglab_events = []
@@ -1560,12 +1569,13 @@ class EEGRecorder:
         self.samples_enqueued = 0
         self.started_at = datetime.now().astimezone()
         self.ended_at = None
+        self.eeglab_events = []
         self.metadata = dict(metadata)
         self.metadata.update(
             {
-                "format": "eego EEG CSV",
+                "format": "eego EEG recording with EEGLAB dataset",
                 "data_file": self.csv_path.name,
-                "event_file": self.event_path.name,
+                "eeglab_data_file": self.eeglab_set_path.name,
                 "eeglab_set_file": self.eeglab_set_path.name,
                 "eeglab_fdt_file": self.eeglab_fdt_path.name,
                 "eeglab_storage": "two_files_set_header_and_float32_fdt_data",
@@ -1612,22 +1622,12 @@ class EEGRecorder:
             samples = np.asarray(data, dtype=np.float64).copy()
             with self.label_lock:
                 label = int(self.current_label)
-            self.queue.put_nowait(("data", samples, label))
+            self.queue.put_nowait((samples, label))
             self.samples_enqueued += int(samples.shape[0])
             return True
         except queue.Full:
             self.dropped_chunks += 1
             self.dropped_samples += int(data.shape[0])
-            return False
-
-    def record_event(self, event):
-        if self.error is not None:
-            return False
-        try:
-            self.queue.put_nowait(("event", dict(event)))
-            return True
-        except queue.Full:
-            self.dropped_events += 1
             return False
 
     def current_sample_index(self):
@@ -1642,29 +1642,11 @@ class EEGRecorder:
         with self.label_lock:
             self.current_label = int(label_code)
 
-    def record_boundary_event(self, event_name):
-        """Record a boundary using the same sample clock as eeg.csv."""
-        sample_index = self.current_sample_index()
-        return self.record_event(
-            {
-                "elapsed_seconds": sample_index / self.sampling_rate,
-                "sample_index": sample_index,
-                "event": event_name,
-                "target": "",
-                "frequency_hz": "",
-                "prediction": "",
-                "correct": "",
-                "label_code": self.current_label,
-            }
-        )
-
     def set_label_for_event(self, event):
         """Set the label for samples acquired after this paradigm event."""
         label = paradigm_label_code(event)
         with self.label_lock:
             self.current_label = label
-            sample_index = int(self.samples_enqueued)
-        return sample_index, label
 
     def stop(self):
         if self.thread.is_alive():
@@ -1703,54 +1685,28 @@ class EEGRecorder:
         previous_label = PARADIGM_LABEL_CODES["none"]
         active_event = None
         try:
-            with (
-                self.csv_path.open("w", newline="", encoding="utf-8") as stream,
-                self.event_path.open("w", newline="", encoding="utf-8") as event_stream,
-                self.eeglab_fdt_path.open("wb") as eeglab_stream,
-            ):
+            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.eeglab_fdt_path.open(
+                "wb"
+            ) as eeglab_stream:
                 writer = csv.writer(stream)
-                event_writer = csv.writer(event_stream)
                 writer.writerow(
                     ["sample_index", "time_s", *self.channels, PARADIGM_LABEL_CHANNEL]
                 )
-                event_writer.writerow(
-                    [
-                        "elapsed_seconds",
-                        "sample_index",
-                        "event",
-                        "target",
-                        "frequency_hz",
-                        "prediction",
-                        "correct",
-                        "label_code",
-                    ]
-                )
+                previous_label = PARADIGM_LABEL_CODES["none"]
+                active_event = None
                 while True:
                     item = self.queue.get()
                     if item is self.stop_token:
                         break
-                    kind, payload, *extra = item
-                    if kind == "event":
-                        event_writer.writerow(
-                            [
-                                payload.get("elapsed_seconds", ""),
-                                payload.get("sample_index", ""),
-                                payload.get("event", ""),
-                                payload.get("target", ""),
-                                payload.get("frequency_hz", ""),
-                                payload.get("prediction", ""),
-                                payload.get("correct", ""),
-                                payload.get("label_code", ""),
-                            ]
-                        )
-                        event_stream.flush()
-                        continue
-                    data = payload
-                    label = int(extra[0]) if extra else PARADIGM_LABEL_CODES["none"]
+                    data, label = item
+                    label = int(label)
                     start_index = self.samples_written
                     if label != previous_label:
-                        self._close_event(active_event, start_index)
-                        active_event = None
+                        if active_event is not None:
+                            active_event["duration"] = start_index - (
+                                int(active_event["latency"]) - 1
+                            )
+                            active_event = None
                         if label != PARADIGM_LABEL_CODES["none"]:
                             active_event = {
                                 "type": label,
@@ -1773,7 +1729,10 @@ class EEGRecorder:
                     self.samples_written += data.shape[0]
                     stream.flush()
                     eeglab_stream.flush()
-                self._close_event(active_event, self.samples_written)
+                if active_event is not None:
+                    active_event["duration"] = self.samples_written - (
+                        int(active_event["latency"]) - 1
+                    )
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -1790,6 +1749,7 @@ class EEGRecorder:
                     )
                 except Exception as exc:
                     self.eeglab_error = str(exc)
+                    self.error = str(exc)
             self.metadata.update(
                 {
                     "ended_at": self.ended_at.isoformat(timespec="seconds"),
@@ -1797,9 +1757,7 @@ class EEGRecorder:
                     "duration_seconds": self.samples_written / self.sampling_rate,
                     "dropped_chunks": self.dropped_chunks,
                     "dropped_samples": self.dropped_samples,
-                    "dropped_events": self.dropped_events,
                     "eeglab_event_count": len(self.eeglab_events),
-                    "eeglab_error": self.eeglab_error,
                     "recording_status": "failed" if self.error else "completed",
                     "error": self.error,
                 }
@@ -2843,7 +2801,6 @@ class ViewerPage(QWidget):
                 self._record_data,
                 Qt.DirectConnection,
             )
-            recorder.record_boundary_event("recording_start")
         except Exception as exc:
             if self.recorder is not None:
                 self.recorder.stop()
@@ -2872,7 +2829,6 @@ class ViewerPage(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
-        recorder.record_boundary_event("recording_stop")
         summary = recorder.stop()
         self.record_button.setText("记录")
         if summary["error"]:
@@ -3019,11 +2975,7 @@ class ViewerPage(QWidget):
         self.current_label_code = paradigm_label_code(payload)
         if self.recorder is None:
             return
-        payload["sample_index"], payload["label_code"] = (
-            self.recorder.set_label_for_event(payload)
-        )
-        payload["elapsed_seconds"] = payload["sample_index"] / self.recorder.sampling_rate
-        self.recorder.record_event(payload)
+        self.recorder.set_label_for_event(payload)
 
     def _close_paradigm_window(self):
         window, self.paradigm_window = self.paradigm_window, None

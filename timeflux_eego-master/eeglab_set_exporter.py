@@ -1,11 +1,4 @@
-# -*- coding: utf-8 -*-
 """Write EEGLAB-compatible ``.set``/``.fdt`` recording files.
-
-内容级移植来源：队友仓库 8_3 的 eeglab_set_exporter.py（两仓 git 历史无共同祖先，
-不做 git merge，见 docs/adr/0002）。移植差异：本模块保留 scipy 作为可选依赖，
-import 失败时不直接抛错，而是把 savemat 置为 None；write_eeglab_set 在运行期检测
-并抛出含 "SciPy" 的 RuntimeError，确保 EEGRecorder 的 CSV/events/fdt 采集本体
-不受影响。
 
 EEGLAB stores continuous data as channels x samples in memory.  In its
 two-file format, the ``.set`` MATLAB file contains the EEG structure and the
@@ -17,11 +10,7 @@ two-file format, the ``.set`` MATLAB file contains the EEG structure and the
 from pathlib import Path
 
 import numpy as np
-
-try:
-    from scipy.io import savemat
-except ImportError:
-    savemat = None
+from scipy.io import savemat
 
 
 EEGLAB_SET_FILENAME = "eeglab_data.set"
@@ -83,12 +72,6 @@ def write_eeglab_set(
     contain dictionaries with ``type`` and ``latency`` and may contain a
     duration measured in samples.
     """
-    if savemat is None:
-        raise RuntimeError(
-            "EEGLAB .set export requires SciPy (scipy.io.savemat). "
-            "Install SciPy to enable this feature."
-        )
-
     set_path = Path(set_path)
     fdt_path = Path(fdt_path)
     channels = [str(channel) for channel in channels]
