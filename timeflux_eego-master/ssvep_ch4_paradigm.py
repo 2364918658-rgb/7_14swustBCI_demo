@@ -42,7 +42,7 @@ except Exception:
     eego_record = None
 
 import numpy as np
-from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
 
 logger = logging.getLogger(__name__)
 
@@ -410,6 +410,9 @@ class Ch4ParadigmWindow(QWidget):
         self.start_button.clicked.connect(self.start)
         self.stop_button = QPushButton("停止")
         self.stop_button.clicked.connect(self.stop)
+        self.fullscreen_button = QPushButton("全屏")
+        self.fullscreen_button.setToolTip("切换全屏；全屏状态下按 Esc 或再次点击退出")
+        self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
 
         top.addWidget(self.output_label, 2)
         top.addWidget(self.phase_label, 2)
@@ -432,7 +435,25 @@ class Ch4ParadigmWindow(QWidget):
             top.addWidget(sim_hint)
         top.addWidget(self.start_button)
         top.addWidget(self.stop_button)
+        top.addWidget(self.fullscreen_button)
         root.addLayout(top)
+        # 顶栏引用：全屏模式下整体隐藏，鼠标移到屏幕顶部时再浮出
+        self._top_bar_layout = top
+        self._top_bar_widgets = [
+            self.output_label,
+            self.phase_label,
+            self.result_label,
+            self.accuracy_label,
+            self.refresh_label,
+            self.srate_box,
+            self.range_box,
+            self.simulate_box,
+            self.start_button,
+            self.stop_button,
+            self.fullscreen_button,
+        ]
+        if self.external_source is not None and self.external_simulated:
+            self._top_bar_widgets.append(sim_hint)
 
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
@@ -450,6 +471,74 @@ class Ch4ParadigmWindow(QWidget):
             grid.setColumnStretch(index % columns, 1)
             grid.setRowStretch(index // columns, 1)
         root.addLayout(grid, 1)
+
+        # 全屏态下：鼠标进入屏幕顶部边缘时浮出顶栏，离开整个屏幕时隐藏。
+        # 在整窗口上挂事件过滤器，避免给每个顶栏 widget 单独装过滤器。
+        self.installEventFilter(self)
+        self._is_fullscreen = False
+        self._top_bar_visible = True
+        # 顶栏浮出/隐藏的触发区高度（屏幕顶部 24 px）
+        self._top_bar_trigger_height = 24
+
+    def eventFilter(self, watched, event):
+        """全屏态下根据鼠标位置自动显隐顶栏。"""
+        if not self._is_fullscreen:
+            return super().eventFilter(watched, event)
+        if event.type() == QEvent.Type.MouseMove:
+            # QMouseEvent.pos() 是相对窗口的；用 mapToGlobal + screen geometry
+            global_pos = event.globalPosition().toPoint() if hasattr(
+                event, "globalPosition"
+            ) else event.globalPos()
+            screen = self.screen()
+            if screen is None:
+                return super().eventFilter(watched, event)
+            screen_rect = screen.geometry()
+            in_screen = screen_rect.contains(global_pos)
+            if not in_screen:
+                if self._top_bar_visible:
+                    self._set_top_bar_visible(False)
+                return super().eventFilter(watched, event)
+            local_y = global_pos.y() - screen_rect.top()
+            should_show = local_y <= self._top_bar_trigger_height
+            if should_show != self._top_bar_visible:
+                self._set_top_bar_visible(should_show)
+        return super().eventFilter(watched, event)
+
+    def _set_top_bar_visible(self, visible):
+        self._top_bar_visible = visible
+        for widget in self._top_bar_widgets:
+            widget.setVisible(visible)
+
+    def toggle_fullscreen(self):
+        if self._is_fullscreen:
+            self.exit_fullscreen()
+        else:
+            self.enter_fullscreen()
+
+    def enter_fullscreen(self):
+        if self._is_fullscreen:
+            return
+        self._is_fullscreen = True
+        self._set_top_bar_visible(False)
+        self.fullscreen_button.setText("退出全屏")
+        self.showFullScreen()
+
+    def exit_fullscreen(self):
+        if not self._is_fullscreen:
+            return
+        self._is_fullscreen = False
+        self._set_top_bar_visible(True)
+        self.fullscreen_button.setText("全屏")
+        self.showNormal()
+        # 退出时不保存几何，回到默认 1280x820 居中
+        self.resize(1280, 820)
+
+    def keyPressEvent(self, event):
+        if self._is_fullscreen and event.key() == Qt.Key.Key_Escape:
+            self.exit_fullscreen()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     # ---------------- 启停 ----------------
 

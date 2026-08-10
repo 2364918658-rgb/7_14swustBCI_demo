@@ -28,6 +28,8 @@ if str(MODULE_DIR) not in sys.path:
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
+from PyQt5.QtCore import Qt as QtCore  # noqa: E402
+
 from ssvep_ch4_paradigm import (  # noqa: E402
     CH4_FREQUENCIES,
     Ch4ParadigmWindow,
@@ -306,3 +308,42 @@ def test_command_consumer_receives_trial_result(qapp):
     assert len(consumer.calls) == 1
     assert consumer.calls[0]["target"] == 1
     window.stop()
+
+
+# ---------------- 6. 全屏按钮 ----------------
+
+
+def test_fullscreen_button_toggles_and_hides_top_bar(qapp):
+    """点击按钮进入全屏，顶栏整行隐藏；按钮文字切到「退出全屏」；再点退出。"""
+    window = _make_window(qapp)
+    assert window._is_fullscreen is False
+    assert window.fullscreen_button.text() == "全屏"
+
+    window.toggle_fullscreen()
+    # offscreen 平台下 showFullScreen 不真正切窗口状态，但我们直接断言内部标志
+    assert window._is_fullscreen is True
+    assert window.fullscreen_button.text() == "退出全屏"
+    for widget in window._top_bar_widgets:
+        assert not widget.isVisible()
+
+    window.toggle_fullscreen()
+    assert window._is_fullscreen is False
+    assert window.fullscreen_button.text() == "全屏"
+    for widget in window._top_bar_widgets:
+        assert widget.isVisible()
+
+
+def test_fullscreen_esc_key_exits(qapp):
+    """Esc 键触发 exit_fullscreen。"""
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtGui import QKeyEvent
+
+    window = _make_window(qapp)
+    window.enter_fullscreen()
+    assert window._is_fullscreen is True
+
+    esc = QKeyEvent(QEvent.Type.KeyPress, QtCore.Key.Key_Escape, QtCore.NoModifier)
+    window.keyPressEvent(esc)
+
+    assert window._is_fullscreen is False
+    assert window.fullscreen_button.text() == "全屏"
