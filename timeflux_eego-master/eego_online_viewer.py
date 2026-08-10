@@ -12,6 +12,15 @@ from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
+# eego SDK 必须先于 PyQt5 完成加载：实测先加载 Qt5 DLL 再加载
+# eego.glue（C 扩展）会触发 access violation（0x8001010d）直接闪退，
+# 顺序反过来则正常。务必保持本 import 在所有 PyQt5 import 之前。
+# eego.glue 只在 Windows 实机环境编译存在；其他平台没有该扩展，静默跳过。
+try:
+    import eego_record  # noqa: F401
+except Exception:
+    eego_record = None
+
 import numpy as np
 try:
     import cv2
@@ -24,6 +33,13 @@ except ImportError as exc:
         "SciPy 是 eego GUI 和 EEGLAB .set 导出的必需依赖。"
         "请运行: python -m pip install -r requirements-viewer.txt"
     ) from exc
+
+from eeglab_set_exporter import (
+    EEGLAB_FDT_FILENAME,
+    EEGLAB_SET_FILENAME,
+    write_eeglab_samples,
+    write_eeglab_set,
+)
 
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
@@ -60,19 +76,8 @@ from eeglab_set_exporter import (
     write_eeglab_set,
 )
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer
-
-CHANNELS_64 = [
-    "FP1", "FPZ", "FP2",
-    "AF3", "AF4",
-    "F7", "F5", "F3", "F1", "FZ", "F2", "F4", "F6", "F8",
-    "FT7", "FC5", "FC3", "FC1", "FCZ", "FC2", "FC4", "FC6", "FT8",
-    "T7", "C5", "C3", "C1", "CZ", "C2", "C4", "C6", "T8",
-    "TP7", "CP5", "CP3", "CP1", "CPZ", "CP2", "CP4", "CP6", "TP8",
-    "P7", "P5", "P3", "P1", "PZ", "P2", "P4", "P6", "P8",
-    "PO7", "PO5", "PO3", "POZ", "PO4", "PO6", "PO8",
-    "O1", "OZ", "O2",
-    "CB1", "CB2", "M1", "M2",
-]
+from eego_source import CHANNELS_64, resolve_channel_indices
+from ssvep_ch4_paradigm import Ch4ParadigmWindow
 
 
 # Normalized positions in a head-shaped map. They are for UI selection only;
@@ -539,23 +544,10 @@ class EegoSource:
         self.channel_indices = self._resolve_channel_indices()
 
     def _resolve_channel_indices(self):
-        actual_names = self.driver.reference_channel_names
-        normalized_indices = {}
-        for index, name in enumerate(actual_names):
-            key = name.strip().upper()
-            if key in normalized_indices:
-                raise ValueError(f"设备返回了重复的参考通道名: {name}")
-            normalized_indices[key] = index
-
-        requested = [name.strip().upper() for name in self.channels]
-        missing = [name for name in self.channels if name.strip().upper() not in normalized_indices]
-        if missing:
-            visible_names = ", ".join(actual_names) or "未提供可识别的通道名"
-            raise ValueError(
-                "无法验证 EEG 通道映射。"
-                f"缺少: {', '.join(missing)}。设备返回: {visible_names}"
-            )
-        return [normalized_indices[name] for name in requested]
+        # 严格名校验 + ref_N 占位名位置回退，逻辑统一在 eego_source
+        return resolve_channel_indices(
+            self.driver.reference_channel_names, self.channels
+        )
 
     def read(self):
         eeg_data, _ = self.driver.get_data()
@@ -754,6 +746,51 @@ class AcquisitionWorker(QObject):
         self.waiting_since = None
         self.waiting_reported = False
         self.data_ready.emit(data)
+
+
+class ParadigmDataTap:
+    """宿主模式下给第4章范式窗口供数的数据分接。
+
+    viewer 采集 chunk 经 AcquisitionWorker.data_ready 推入（push），
+    范式窗口按自己的节奏 read() 取走；列重排到范式要求的通道顺序。
+    分接只复制数据，不影响 viewer 的显示 / 记录 / 分析。
+    """
+
+    def __init__(self, source_channels, target_channels, sampling_rate):
+        normalized = [str(c).strip().upper() for c in source_channels]
+        self.indices = [
+            normalized.index(str(c).strip().upper()) for c in target_channels
+        ]
+        self.pending = deque()
+        self.pending_samples = 0
+        # 范式窗口未启动或卡顿时丢弃最旧数据，防止内存积压
+        self.max_samples = max(int(sampling_rate) * 4, 4096)
+        # push 在采集 worker 线程执行（pyqtSignal 对非 QObject 接收者等同
+        # DirectConnection），read 由范式窗口定时器在主线程执行，必须加锁
+        self._lock = threading.Lock()
+
+    def push(self, data):
+        arr = np.asarray(data)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] <= max(self.indices):
+            return
+        chunk = arr[:, self.indices]
+        with self._lock:
+            self.pending.append(chunk)
+            self.pending_samples += chunk.shape[0]
+            while self.pending_samples > self.max_samples and self.pending:
+                dropped = self.pending.popleft()
+                self.pending_samples -= dropped.shape[0]
+
+    def read(self):
+        with self._lock:
+            if not self.pending:
+                return None
+            chunks = list(self.pending)
+            self.pending.clear()
+            self.pending_samples = 0
+        if len(chunks) == 1:
+            return chunks[0]
+        return np.concatenate(chunks, axis=0)
 
 
 class SignalQualityMonitor:
@@ -1515,6 +1552,8 @@ class EEGRecorder:
         self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
         self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
         self.metadata_path = self.output_directory / "metadata.json"
+        self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
+        self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
         self.channels = list(channels)
         self.sampling_rate = int(sampling_rate)
         self.queue = queue.Queue(maxsize=512)
@@ -1523,6 +1562,8 @@ class EEGRecorder:
         self.dropped_chunks = 0
         self.dropped_samples = 0
         self.error = None
+        self.eeglab_error = None
+        self.eeglab_events = []
         self.label_lock = threading.Lock()
         self.current_label = PARADIGM_LABEL_CODES["none"]
         self.samples_enqueued = 0
@@ -1622,9 +1663,27 @@ class EEGRecorder:
             "dropped_chunks": self.dropped_chunks,
             "dropped_samples": self.dropped_samples,
             "error": self.error,
+            "eeglab_error": self.eeglab_error,
         }
 
+    @staticmethod
+    def _close_event(active_event, end_index):
+        """Compute EEGLAB event duration in samples.
+
+        ``active_event["latency"]`` is stored 1-based (per EEGLAB convention);
+        ``end_index`` is the 0-based sample index of the next label transition
+        (or the total samples written at flush). Duration = end_index -
+        (latency - 1) so a same-block event resolves to 0 if it never
+        transitioned out before the buffer ended.
+        """
+        if active_event is None:
+            return None
+        active_event["duration"] = end_index - (int(active_event["latency"]) - 1)
+        return active_event
+
     def _write_loop(self):
+        previous_label = PARADIGM_LABEL_CODES["none"]
+        active_event = None
         try:
             with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.eeglab_fdt_path.open(
                 "wb"
@@ -1689,6 +1748,7 @@ class EEGRecorder:
                         self.eeglab_events,
                     )
                 except Exception as exc:
+                    self.eeglab_error = str(exc)
                     self.error = str(exc)
             self.metadata.update(
                 {
@@ -2155,6 +2215,7 @@ class ViewerPage(QWidget):
         self.pending_export = None
         self.paradigm_window = None
         self.paradigm_mode = False
+        self.paradigm_tap = None
         self.mi_paradigm_window = None
         self.mi_mode = False
         self.ssvep_stimulus_active = True
@@ -2301,7 +2362,9 @@ class ViewerPage(QWidget):
         self.record_button.clicked.connect(self._toggle_recording)
 
         self.paradigm_button = QPushButton("SSVEP 范式")
-        self.paradigm_button.setToolTip("使用当前采集连接启动八目标 SSVEP 范式")
+        self.paradigm_button.setToolTip(
+            "使用当前采集连接启动第4章采样正弦编码范式（8 目标闭环）"
+        )
         self.paradigm_button.clicked.connect(self._launch_ssvep_paradigm)
 
         self.mi_paradigm_button = QPushButton("运动想象")
@@ -2543,10 +2606,20 @@ class ViewerPage(QWidget):
             status_text = f"模拟数据 | {sampling_rate} Hz | {len(channels)} 通道"
             initial_status = status_text
         else:
-            source_type = EegoSource
-            source_args = (channels, mask_names, sampling_rate, reference_range)
+            # eego SDK（COM/RPC）必须在主线程完成初始化：在 worker 线程里
+            # 首次加载 eego.glue/DLL 会触发 access violation（0x8001010d）
+            # 导致进程直接退出。这里在主线程建好数据源，worker 线程只读数据。
+            try:
+                prebuilt_source = EegoSource(
+                    channels, mask_names, sampling_rate, reference_range
+                )
+            except Exception as exc:
+                QMessageBox.critical(self, "eego 连接失败", str(exc))
+                return False
+            source_type = lambda: prebuilt_source  # noqa: E731
+            source_args = ()
             status_text = f"eego 在线采集 | {sampling_rate} Hz | {len(channels)} 通道"
-            initial_status = f"eego 连接中 | {sampling_rate} Hz | {len(channels)} 通道"
+            initial_status = f"eego 已连接 | {sampling_rate} Hz | {len(channels)} 通道"
 
         self.status.setText(initial_status)
         self._start_acquisition(source_type, source_args, status_text)
@@ -2855,26 +2928,42 @@ class ViewerPage(QWidget):
             self.paradigm_window.raise_()
             return
 
+        # 宿主模式（ADR: docs/adr/0001）：范式吃 viewer 采集流的数据分接，
+        # 不自己开设备；范式窗口自带分析器，viewer 实时分析暂停，
+        # 范式窗口关闭后自动恢复
         self._stop_analysis_worker()
         self.paradigm_mode = True
         self.ssvep_stimulus_active = False
-        if not self._configure_ssvep(
-            self.canvas.channels,
-            self.canvas.sampling_rate,
-            frequencies=PARADIGM_FREQUENCIES,
-            update_seconds=0.2,
-        ):
+        self.ssvep_label.setText("SSVEP: 范式运行中")
+
+        tap = ParadigmDataTap(
+            self.canvas.channels, SSVEP_CHANNELS, self.canvas.sampling_rate
+        )
+        self.acquisition_worker.data_ready.connect(tap.push)
+
+        try:
+            window = Ch4ParadigmWindow(
+                sampling_rate=int(self.canvas.sampling_rate),
+                reference_range=int(self.current_reference_range),
+                external_source=tap,
+                external_simulated=bool(self.current_simulate),
+            )
+        except Exception as exc:
+            # 构造失败（如刷新率实测异常）：恢复 viewer 分析，不留半开状态
+            self.acquisition_worker.data_ready.disconnect(tap.push)
             self.paradigm_mode = False
             self.ssvep_stimulus_active = True
-            self._start_analysis_worker()
+            self.ssvep_label.setText("SSVEP: --")
+            if self._configure_ssvep(self.canvas.channels, self.canvas.sampling_rate):
+                self._start_analysis_worker()
+            QMessageBox.critical(self, "无法启动范式", str(exc))
             return
-        self._start_analysis_worker()
 
-        self.paradigm_window = IntegratedSSVEPParadigmWindow(PARADIGM_FREQUENCIES)
-        self.paradigm_window.phase_changed.connect(self._paradigm_phase_changed)
-        self.paradigm_window.event_occurred.connect(self._record_paradigm_event)
-        self.paradigm_window.window_closed.connect(self._paradigm_closed)
-        self.paradigm_window.show()
+        self.paradigm_tap = tap
+        window.event_occurred.connect(self._record_paradigm_event)
+        window.window_closed.connect(self._paradigm_closed)
+        self.paradigm_window = window
+        window.show()
 
     def _paradigm_phase_changed(self, phase, event):
         self.ssvep_stimulus_active = phase == "stimulus"
@@ -2890,6 +2979,12 @@ class ViewerPage(QWidget):
 
     def _close_paradigm_window(self):
         window, self.paradigm_window = self.paradigm_window, None
+        tap, self.paradigm_tap = self.paradigm_tap, None
+        if tap is not None and self.acquisition_worker is not None:
+            try:
+                self.acquisition_worker.data_ready.disconnect(tap.push)
+            except TypeError:
+                pass
         if window is not None:
             window.blockSignals(True)
             window.close()
@@ -2898,6 +2993,13 @@ class ViewerPage(QWidget):
         self.paradigm_window = None
         self.paradigm_mode = False
         self.ssvep_stimulus_active = True
+        if self.paradigm_tap is not None and self.acquisition_worker is not None:
+            try:
+                self.acquisition_worker.data_ready.disconnect(self.paradigm_tap.push)
+            except TypeError:
+                pass
+        self.paradigm_tap = None
+        self.ssvep_label.setText("SSVEP: --")
         if self.acquisition_worker is None:
             return
         self._stop_analysis_worker()
