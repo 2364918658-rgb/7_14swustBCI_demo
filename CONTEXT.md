@@ -24,3 +24,7 @@
 - **独立模式（standalone mode）**：第4章范式作为独立脚本（`python ssvep_ch4_paradigm.py`）运行，自己创建模拟源或 EEGO 数据源。
 - **数据分接（data tap）**：宿主模式下范式取得数据的机制。viewer 每读到一批数据就复制一份给范式窗口，viewer 自身的显示、记录、分析不受影响。
 - **paradigm_label（范式标签）**：记录文件中的整数事件标签列，标记每行数据所处的范式阶段。0=非刺激阶段，201~208=SSVEP 刺激目标 1~8，401/402=左/右手运动想象。工单 06 离线分析依赖该列切分 trial。
+- **EEGLAB .set/.fdt 导出**：EEGLAB 标准两文件数据集格式。`.set` 为 MATLAB v7 头文件（含 EEG 结构、事件、通道信息），`.fdt` 为连续脑电数据的小端 float32 伴生文件（channels × samples）。本项目在线记录完成后可选导出，供 EEGLAB 直接打开。
+- **离线采集模式（offline acquisition mode）**：第4章范式的一种运行配置：cue 随机 → 5 s 刺激 → 1 s 休息，关闭在线识别，仅采集带 paradigm_label 的连续数据。用于用户自采离线数据。
+- **指令消费者（command consumer）**：第4章范式 `_finish_trial` 中接收 trial 识别结果的插件接口。默认空操作；接入 Tello 时把识别符号 A~H 映射为无人机一次性控制指令。
+- **Tello 一次性触发（Tello one-shot trigger）**：每完成一个 trial，把识别出的 SSVEP 符号映射为一条 Tello SDK 指令（如 `forward 50`），通过 WiFi UDP `192.168.10.1:8889` 发送一次。失败静默降级，不阻塞范式。
