@@ -640,7 +640,8 @@ class Ch4ParadigmWindow(QWidget):
             f"阶段：刺激 | 请看 {symbol}（{frequency:.1f} Hz）"
         )
         for index, target in enumerate(self.targets, start=1):
-            target.set_cued(index == self.current_target)
+            # 黄色箭头只用于提示阶段；闪烁开始时立即隐藏。
+            target.set_cued(False)
             target.set_active(True)
         self._emit_phase_event("stimulus")
 

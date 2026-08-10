@@ -14,6 +14,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ if str(MODULE_DIR) not in sys.path:
 from eego_online_viewer import CHANNELS_64, EegoSource  # noqa: E402
 
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
+CA208_SSVEP_REF_INDICES = [25, 53, 54, 28, 55, 56, 29, 63, 30]
 
 
 class FakeDriver:
@@ -37,11 +39,14 @@ class FakeDriver:
         pass
 
 
+def install_fake_driver(monkeypatch, driver):
+    module = types.ModuleType("eego_record")
+    module.EegoDriver = driver
+    monkeypatch.setitem(sys.modules, "eego_record", module)
+
+
 def make_source(monkeypatch, names, channels=SSVEP_CHANNELS):
-    monkeypatch.setattr(
-        "eego_record.EegoDriver",
-        lambda **kwargs: FakeDriver(names, **kwargs),
-    )
+    install_fake_driver(monkeypatch, lambda **kwargs: FakeDriver(names, **kwargs))
     return EegoSource(
         channels=channels,
         mask_names=None,
@@ -56,6 +61,10 @@ def test_placeholder_names_fall_back_to_positional_layout(monkeypatch):
     assert source.channel_indices == [
         CHANNELS_64.index(name) for name in SSVEP_CHANNELS
     ]
+
+
+def test_ca208_ssvep_channels_use_official_ref_slots():
+    assert [CHANNELS_64.index(name) for name in SSVEP_CHANNELS] == CA208_SSVEP_REF_INDICES
 
 
 def test_real_names_use_strict_name_mapping(monkeypatch):
@@ -109,7 +118,7 @@ def test_paradigm_eego_source_slices_positionally(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr("eego_record.EegoDriver", FakeStreamDriver)
+    install_fake_driver(monkeypatch, FakeStreamDriver)
     source = eego_source.EegoSource(sampling_rate=1000, reference_range=1)
     assert source.channel_indices == expected_indices
 
