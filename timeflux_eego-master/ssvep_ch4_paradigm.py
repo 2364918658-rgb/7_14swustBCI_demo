@@ -83,6 +83,11 @@ STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
 IDLE_GRAY = 70
 
+# 刺激区留白：避免全屏时 8 个目标无缝铺满、字母过于拥挤。
+TARGET_GRID_MARGIN = 18
+TARGET_GRID_SPACING = 18
+TARGET_FONT_SCALE = 0.28
+
 # 刷新率合理范围：超出则视为读取异常，明确报错
 REFRESH_RATE_MIN = 30.0
 REFRESH_RATE_MAX = 240.0
@@ -239,7 +244,7 @@ class Ch4FlickerTarget(QWidget):
             )
 
         painter.setPen(QColor(text_value, text_value, text_value))
-        font_size = max(26, int(min(self.width(), self.height()) * 0.36))
+        font_size = max(26, int(min(self.width(), self.height()) * TARGET_FONT_SCALE))
         painter.setFont(QFont("Times New Roman", font_size, QFont.Weight.Bold))
         painter.drawText(
             self.rect().adjusted(8, int(self.height() * 0.18), -8, -8),
@@ -410,6 +415,9 @@ class Ch4ParadigmWindow(QWidget):
         self.start_button.clicked.connect(self.start)
         self.stop_button = QPushButton("停止")
         self.stop_button.clicked.connect(self.stop)
+        self.fullscreen_button = QPushButton("全屏")
+        self.fullscreen_button.setToolTip("切换全屏；全屏状态下按 Esc 或再次点击退出")
+        self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
 
         top.addWidget(self.output_label, 2)
         top.addWidget(self.phase_label, 2)
@@ -432,7 +440,25 @@ class Ch4ParadigmWindow(QWidget):
             top.addWidget(sim_hint)
         top.addWidget(self.start_button)
         top.addWidget(self.stop_button)
+        top.addWidget(self.fullscreen_button)
         root.addLayout(top)
+        # 保留顶栏引用，便于显式保证普通模式和全屏模式下都始终可见。
+        self._top_bar_layout = top
+        self._top_bar_widgets = [
+            self.output_label,
+            self.phase_label,
+            self.result_label,
+            self.accuracy_label,
+            self.refresh_label,
+            self.srate_box,
+            self.range_box,
+            self.simulate_box,
+            self.start_button,
+            self.stop_button,
+            self.fullscreen_button,
+        ]
+        if self.external_source is not None and self.external_simulated:
+            self._top_bar_widgets.append(sim_hint)
 
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
@@ -440,8 +466,14 @@ class Ch4ParadigmWindow(QWidget):
         root.addWidget(line)
 
         grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(0)
+        grid.setContentsMargins(
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+        )
+        grid.setSpacing(TARGET_GRID_SPACING)
+        self.target_grid = grid
         columns = 4
         for index, frequency in enumerate(self.frequencies):
             target = Ch4FlickerTarget(TARGET_SYMBOLS[index], frequency)
@@ -450,6 +482,45 @@ class Ch4ParadigmWindow(QWidget):
             grid.setColumnStretch(index % columns, 1)
             grid.setRowStretch(index // columns, 1)
         root.addLayout(grid, 1)
+
+        self._is_fullscreen = False
+        self._top_bar_visible = True
+
+    def _set_top_bar_visible(self, visible):
+        self._top_bar_visible = visible
+        for widget in self._top_bar_widgets:
+            widget.setVisible(visible)
+
+    def toggle_fullscreen(self):
+        if self._is_fullscreen:
+            self.exit_fullscreen()
+        else:
+            self.enter_fullscreen()
+
+    def enter_fullscreen(self):
+        if self._is_fullscreen:
+            return
+        self._is_fullscreen = True
+        self._set_top_bar_visible(True)
+        self.fullscreen_button.setText("退出全屏")
+        self.showFullScreen()
+
+    def exit_fullscreen(self):
+        if not self._is_fullscreen:
+            return
+        self._is_fullscreen = False
+        self._set_top_bar_visible(True)
+        self.fullscreen_button.setText("全屏")
+        self.showNormal()
+        # 退出时不保存几何，回到默认 1280x820 居中
+        self.resize(1280, 820)
+
+    def keyPressEvent(self, event):
+        if self._is_fullscreen and event.key() == Qt.Key.Key_Escape:
+            self.exit_fullscreen()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     # ---------------- 启停 ----------------
 
