@@ -31,6 +31,13 @@ try:
 except ImportError:
     butter = iirnotch = sosfilt = sosfilt_zi = tf2sos = None
 
+from eeglab_set_exporter import (
+    EEGLAB_FDT_FILENAME,
+    EEGLAB_SET_FILENAME,
+    write_eeglab_samples,
+    write_eeglab_set,
+)
+
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
@@ -1535,6 +1542,8 @@ class EEGRecorder:
         self.csv_path = self.output_directory / "eeg.csv"
         self.event_path = self.output_directory / "events.csv"
         self.metadata_path = self.output_directory / "metadata.json"
+        self.eeglab_set_path = self.output_directory / EEGLAB_SET_FILENAME
+        self.eeglab_fdt_path = self.output_directory / EEGLAB_FDT_FILENAME
         self.channels = list(channels)
         self.sampling_rate = int(sampling_rate)
         self.queue = queue.Queue(maxsize=512)
@@ -1544,6 +1553,8 @@ class EEGRecorder:
         self.dropped_samples = 0
         self.dropped_events = 0
         self.error = None
+        self.eeglab_error = None
+        self.eeglab_events = []
         self.label_lock = threading.Lock()
         self.current_label = PARADIGM_LABEL_CODES["none"]
         self.samples_enqueued = 0
@@ -1555,6 +1566,11 @@ class EEGRecorder:
                 "format": "eego EEG CSV",
                 "data_file": self.csv_path.name,
                 "event_file": self.event_path.name,
+                "eeglab_set_file": self.eeglab_set_path.name,
+                "eeglab_fdt_file": self.eeglab_fdt_path.name,
+                "eeglab_storage": "two_files_set_header_and_float32_fdt_data",
+                "eeglab_data_layout": "channels_by_samples_when_loaded_in_eeglab",
+                "eeglab_data_precision": "float32_little_endian",
                 "units": "uV",
                 "channels": self.channels + [PARADIGM_LABEL_CHANNEL],
                 "physical_channels": self.channels,
@@ -1570,6 +1586,13 @@ class EEGRecorder:
                     },
                 },
                 "sampling_rate_hz": self.sampling_rate,
+                "eeglab_import": {
+                    "data_format": "EEGLAB .set dataset",
+                    "open_method": "File > Load existing dataset",
+                    "number_of_channels": len(self.channels),
+                    "continuous_data": True,
+                    "label_storage": "EEG.event (not an EEG channel)",
+                },
                 "started_at": self.started_at.isoformat(timespec="seconds"),
                 "recording_status": "recording",
             }
@@ -1658,13 +1681,18 @@ class EEGRecorder:
             "dropped_chunks": self.dropped_chunks,
             "dropped_samples": self.dropped_samples,
             "error": self.error,
+            "eeglab_error": self.eeglab_error,
         }
 
     def _write_loop(self):
+        previous_label = PARADIGM_LABEL_CODES["none"]
+        active_event = None
         try:
-            with self.csv_path.open("w", newline="", encoding="utf-8") as stream, self.event_path.open(
-                "w", newline="", encoding="utf-8"
-            ) as event_stream:
+            with (
+                self.csv_path.open("w", newline="", encoding="utf-8") as stream,
+                self.event_path.open("w", newline="", encoding="utf-8") as event_stream,
+                self.eeglab_fdt_path.open("wb") as eeglab_stream,
+            ):
                 writer = csv.writer(stream)
                 event_writer = csv.writer(event_stream)
                 writer.writerow(
@@ -1705,6 +1733,20 @@ class EEGRecorder:
                     data = payload
                     label = int(extra[0]) if extra else PARADIGM_LABEL_CODES["none"]
                     start_index = self.samples_written
+                    if label != previous_label:
+                        if active_event is not None:
+                            active_event["duration"] = start_index - (
+                                int(active_event["latency"]) - 1
+                            )
+                            active_event = None
+                        if label != PARADIGM_LABEL_CODES["none"]:
+                            active_event = {
+                                "type": label,
+                                "latency": start_index + 1,
+                                "duration": 0,
+                            }
+                            self.eeglab_events.append(active_event)
+                        previous_label = label
                     for offset, row in enumerate(data):
                         sample_index = start_index + offset
                         writer.writerow(
@@ -1715,12 +1757,30 @@ class EEGRecorder:
                                 label,
                             ]
                         )
+                    write_eeglab_samples(eeglab_stream, data, len(self.channels))
                     self.samples_written += data.shape[0]
                     stream.flush()
+                    eeglab_stream.flush()
+                if active_event is not None:
+                    active_event["duration"] = self.samples_written - (
+                        int(active_event["latency"]) - 1
+                    )
         except Exception as exc:
             self.error = str(exc)
         finally:
             self.ended_at = datetime.now().astimezone()
+            if self.error is None:
+                try:
+                    write_eeglab_set(
+                        self.eeglab_set_path,
+                        self.eeglab_fdt_path,
+                        self.channels,
+                        self.sampling_rate,
+                        self.samples_written,
+                        self.eeglab_events,
+                    )
+                except Exception as exc:
+                    self.eeglab_error = str(exc)
             self.metadata.update(
                 {
                     "ended_at": self.ended_at.isoformat(timespec="seconds"),
@@ -1729,6 +1789,8 @@ class EEGRecorder:
                     "dropped_chunks": self.dropped_chunks,
                     "dropped_samples": self.dropped_samples,
                     "dropped_events": self.dropped_events,
+                    "eeglab_event_count": len(self.eeglab_events),
+                    "eeglab_error": self.eeglab_error,
                     "recording_status": "failed" if self.error else "completed",
                     "error": self.error,
                 }
