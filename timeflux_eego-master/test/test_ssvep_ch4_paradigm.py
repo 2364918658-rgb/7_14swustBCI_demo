@@ -313,8 +313,8 @@ def test_command_consumer_receives_trial_result(qapp):
 # ---------------- 6. 全屏按钮 ----------------
 
 
-def test_fullscreen_button_toggles_and_hides_top_bar(qapp):
-    """点击按钮进入全屏，顶栏整行隐藏；按钮文字切到「退出全屏」；再点退出。"""
+def test_fullscreen_button_toggles_and_keeps_top_bar_visible(qapp):
+    """点击按钮进入全屏时顶栏保持可见，按钮文字切到「退出全屏」。"""
     window = _make_window(qapp)
     assert window._is_fullscreen is False
     assert window.fullscreen_button.text() == "全屏"
@@ -324,13 +324,25 @@ def test_fullscreen_button_toggles_and_hides_top_bar(qapp):
     assert window._is_fullscreen is True
     assert window.fullscreen_button.text() == "退出全屏"
     for widget in window._top_bar_widgets:
-        assert not widget.isVisible()
+        assert widget.isVisible()
 
     window.toggle_fullscreen()
     assert window._is_fullscreen is False
     assert window.fullscreen_button.text() == "全屏"
     for widget in window._top_bar_widgets:
         assert widget.isVisible()
+
+
+def test_target_grid_has_breathing_room(qapp):
+    """刺激目标之间及网格四周保留间距，避免全屏时无缝铺满。"""
+    window = _make_window(qapp)
+
+    margins = window.target_grid.contentsMargins()
+    assert window.target_grid.spacing() > 0
+    assert margins.left() > 0
+    assert margins.top() > 0
+    assert margins.right() > 0
+    assert margins.bottom() > 0
 
 
 def test_fullscreen_esc_key_exits(qapp):

@@ -42,7 +42,7 @@ except Exception:
     eego_record = None
 
 import numpy as np
-from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,11 @@ TARGET_SYMBOLS = list("ABCDEFGH")
 STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
 IDLE_GRAY = 70
+
+# 刺激区留白：避免全屏时 8 个目标无缝铺满、字母过于拥挤。
+TARGET_GRID_MARGIN = 18
+TARGET_GRID_SPACING = 18
+TARGET_FONT_SCALE = 0.28
 
 # 刷新率合理范围：超出则视为读取异常，明确报错
 REFRESH_RATE_MIN = 30.0
@@ -239,7 +244,7 @@ class Ch4FlickerTarget(QWidget):
             )
 
         painter.setPen(QColor(text_value, text_value, text_value))
-        font_size = max(26, int(min(self.width(), self.height()) * 0.36))
+        font_size = max(26, int(min(self.width(), self.height()) * TARGET_FONT_SCALE))
         painter.setFont(QFont("Times New Roman", font_size, QFont.Weight.Bold))
         painter.drawText(
             self.rect().adjusted(8, int(self.height() * 0.18), -8, -8),
@@ -437,7 +442,7 @@ class Ch4ParadigmWindow(QWidget):
         top.addWidget(self.stop_button)
         top.addWidget(self.fullscreen_button)
         root.addLayout(top)
-        # 顶栏引用：全屏模式下整体隐藏，鼠标移到屏幕顶部时再浮出
+        # 保留顶栏引用，便于显式保证普通模式和全屏模式下都始终可见。
         self._top_bar_layout = top
         self._top_bar_widgets = [
             self.output_label,
@@ -461,8 +466,14 @@ class Ch4ParadigmWindow(QWidget):
         root.addWidget(line)
 
         grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(0)
+        grid.setContentsMargins(
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+            TARGET_GRID_MARGIN,
+        )
+        grid.setSpacing(TARGET_GRID_SPACING)
+        self.target_grid = grid
         columns = 4
         for index, frequency in enumerate(self.frequencies):
             target = Ch4FlickerTarget(TARGET_SYMBOLS[index], frequency)
@@ -472,37 +483,8 @@ class Ch4ParadigmWindow(QWidget):
             grid.setRowStretch(index // columns, 1)
         root.addLayout(grid, 1)
 
-        # 全屏态下：鼠标进入屏幕顶部边缘时浮出顶栏，离开整个屏幕时隐藏。
-        # 在整窗口上挂事件过滤器，避免给每个顶栏 widget 单独装过滤器。
-        self.installEventFilter(self)
         self._is_fullscreen = False
         self._top_bar_visible = True
-        # 顶栏浮出/隐藏的触发区高度（屏幕顶部 24 px）
-        self._top_bar_trigger_height = 24
-
-    def eventFilter(self, watched, event):
-        """全屏态下根据鼠标位置自动显隐顶栏。"""
-        if not self._is_fullscreen:
-            return super().eventFilter(watched, event)
-        if event.type() == QEvent.Type.MouseMove:
-            # QMouseEvent.pos() 是相对窗口的；用 mapToGlobal + screen geometry
-            global_pos = event.globalPosition().toPoint() if hasattr(
-                event, "globalPosition"
-            ) else event.globalPos()
-            screen = self.screen()
-            if screen is None:
-                return super().eventFilter(watched, event)
-            screen_rect = screen.geometry()
-            in_screen = screen_rect.contains(global_pos)
-            if not in_screen:
-                if self._top_bar_visible:
-                    self._set_top_bar_visible(False)
-                return super().eventFilter(watched, event)
-            local_y = global_pos.y() - screen_rect.top()
-            should_show = local_y <= self._top_bar_trigger_height
-            if should_show != self._top_bar_visible:
-                self._set_top_bar_visible(should_show)
-        return super().eventFilter(watched, event)
 
     def _set_top_bar_visible(self, visible):
         self._top_bar_visible = visible
@@ -519,7 +501,7 @@ class Ch4ParadigmWindow(QWidget):
         if self._is_fullscreen:
             return
         self._is_fullscreen = True
-        self._set_top_bar_visible(False)
+        self._set_top_bar_visible(True)
         self.fullscreen_button.setText("退出全屏")
         self.showFullScreen()
 
