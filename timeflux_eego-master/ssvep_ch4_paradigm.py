@@ -24,6 +24,7 @@
    的 EegoDriver，接口保持可接）。
 """
 import argparse
+import logging
 import os
 import random
 import sys
@@ -42,6 +43,9 @@ except Exception:
 
 import numpy as np
 from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
+
+logger = logging.getLogger(__name__)
+
 from PyQt5.QtGui import QColor, QFont, QGuiApplication, QPainter
 from PyQt5.QtWidgets import (
     QApplication,
@@ -280,6 +284,8 @@ class Ch4ParadigmWindow(QWidget):
         on_trial_result=None,
         external_source=None,
         external_simulated=False,
+        offline=False,
+        command_consumer=None,
     ):
         super().__init__()
         self.setWindowTitle("SSVEP 第4章 采样正弦编码范式")
@@ -291,14 +297,25 @@ class Ch4ParadigmWindow(QWidget):
         # 宿主模式：数据源由 viewer 采集流分接而来，本窗口不创建/不关闭
         self.external_source = external_source
         self.external_simulated = bool(external_simulated)
+        # 离线采集模式：只跑 cue → 5 s 刺激 → 1 s 休息，关闭在线识别
+        self.offline = bool(offline)
+        # 指令消费者：每个 trial 识别结果映射为外部指令（如 Tello 无人机），默认空操作
+        self.command_consumer = command_consumer
         # 启动即实测刷新率；异常时 measure_refresh_rate 直接抛 RuntimeError
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
-        self.stimulus_seconds = float(stimulus_seconds)
+        if self.offline:
+            self.stimulus_seconds = 5.0
+            self.feedback_seconds = 1.0
+            self.trial_order = "random"
+            self.analysis_enabled = False
+        else:
+            self.stimulus_seconds = float(stimulus_seconds)
+            self.feedback_seconds = float(feedback_seconds)
+            if trial_order not in ("random", "sequential"):
+                raise ValueError(f"未知 trial_order: {trial_order!r}")
+            self.trial_order = trial_order
+            self.analysis_enabled = True
         self.cue_seconds = float(cue_seconds)
-        self.feedback_seconds = float(feedback_seconds)
-        if trial_order not in ("random", "sequential"):
-            raise ValueError(f"未知 trial_order: {trial_order!r}")
-        self.trial_order = trial_order
         self.backend = backend
         self.max_trials = max_trials
         self.on_trial_result = on_trial_result
@@ -439,15 +456,18 @@ class Ch4ParadigmWindow(QWidget):
         self.simulate = self.simulate_box.isChecked()
 
         try:
-            self.analyzer = OnlineSSVEPAnalyzer(
-                sampling_rate=self.sampling_rate,
-                frequencies=self.frequencies,
-                # 识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）
-                window_seconds=self.stimulus_seconds,
-                update_seconds=ANALYZER_UPDATE_SECONDS,
-                backend=self.backend,
-                allow_fallback=False,
-            )
+            if self.analysis_enabled:
+                self.analyzer = OnlineSSVEPAnalyzer(
+                    sampling_rate=self.sampling_rate,
+                    frequencies=self.frequencies,
+                    # 识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）
+                    window_seconds=self.stimulus_seconds,
+                    update_seconds=ANALYZER_UPDATE_SECONDS,
+                    backend=self.backend,
+                    allow_fallback=False,
+                )
+            else:
+                self.analyzer = None
             if self.external_source is not None:
                 # 宿主模式：吃 viewer 采集流的数据分接，不开自己的数据源
                 self.source = self.external_source
@@ -629,16 +649,20 @@ class Ch4ParadigmWindow(QWidget):
             self.phase_label.setText(
                 f"阶段：反馈 | 目标 {target_symbol}，识别 {predicted_symbol}"
             )
+        elif self.offline:
+            correct = False
+            self.phase_label.setText(f"阶段：休息 | 目标 {target_symbol}")
         else:
             correct = False
             self.phase_label.setText(
                 f"阶段：反馈 | 目标 {target_symbol}，无有效识别"
             )
 
-        accuracy = 100.0 * self.correct_trials / max(self.total_trials, 1)
-        self.accuracy_label.setText(
-            f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
-        )
+        if not self.offline:
+            accuracy = 100.0 * self.correct_trials / max(self.total_trials, 1)
+            self.accuracy_label.setText(
+                f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
+            )
 
         if self.on_trial_result is not None:
             self.on_trial_result(
@@ -649,6 +673,19 @@ class Ch4ParadigmWindow(QWidget):
                     "correct": correct,
                 }
             )
+
+        if self.command_consumer is not None:
+            try:
+                self.command_consumer.on_trial_result(
+                    {
+                        "trial": self.total_trials,
+                        "target": target_label,
+                        "predicted": predicted_label,
+                        "correct": correct,
+                    }
+                )
+            except Exception as exc:
+                logger.warning("指令消费者调用失败: %s", exc)
 
         self.event_occurred.emit(
             {
@@ -694,6 +731,11 @@ def main():
         "--trial-order", choices=["random", "sequential"], default="random"
     )
     parser.add_argument("--backend", choices=["scca", "fbscca"], default="scca")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="离线采集模式：cue 随机 → 5 s 刺激 → 1 s 休息，关闭在线识别",
+    )
     args = parser.parse_args()
 
     app = QApplication(sys.argv)
@@ -713,6 +755,7 @@ def main():
             feedback_seconds=args.feedback_seconds,
             trial_order=args.trial_order,
             backend=args.backend,
+            offline=args.offline,
         )
     except RuntimeError as exc:
         # 刷新率实测失败：明确报错退出，不静默假设 60 Hz

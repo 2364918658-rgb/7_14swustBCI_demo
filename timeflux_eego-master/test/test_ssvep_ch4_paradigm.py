@@ -218,3 +218,91 @@ def test_target_config_matches_paper():
     assert CH4_FREQUENCIES[-1] == pytest.approx(9.4)
     assert np.allclose(np.diff(CH4_FREQUENCIES), 0.2)
     assert TARGET_SYMBOLS == list("ABCDEFGH")
+
+
+# ---------------- 5. 离线采集模式 ----------------
+
+
+def test_offline_mode_forces_5s_stimulus_and_1s_rest(qapp):
+    window = _make_window(qapp, offline=True)
+    assert window.offline is True
+    assert window.analysis_enabled is False
+    assert window.stimulus_seconds == 5.0
+    assert window.feedback_seconds == 1.0
+    assert window.trial_order == "random"
+    assert window.stimulus_frames == int(round(5.0 * REFRESH_RATE))
+    assert window.feedback_frames == int(round(1.0 * REFRESH_RATE))
+
+
+def test_offline_mode_does_not_create_analyzer(qapp):
+    window = _make_window(qapp, offline=True)
+    _start_paused(window)
+    assert window.analyzer is None
+    # 数据轮询应因 analyzer 为 None 直接返回，不抛异常
+    window._poll_data()
+    window.stop()
+
+
+def test_offline_state_machine_emits_phase_events(qapp):
+    events = []
+    window = _make_window(qapp, offline=True, max_trials=1)
+    window.event_occurred.connect(events.append)
+    _start_paused(window)
+
+    # 完整走一个 trial
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    assert window.phase == "stimulus"
+    for _ in range(window.stimulus_frames):
+        window._on_frame()
+    assert window.phase == "feedback"
+    for _ in range(window.feedback_frames):
+        window._on_frame()
+    # max_trials=1 时 _finish_trial 已调 stop()，started 为 False
+    assert window.total_trials == 1
+    assert window.started is False
+
+    phase_events = [e for e in events if e.get("event") in ("cue", "stimulus", "feedback")]
+    assert len(phase_events) >= 3
+    assert phase_events[0]["event"] == "cue"
+    assert "stimulus" in {e["event"] for e in phase_events}
+    assert "feedback" in {e["event"] for e in phase_events}
+
+    # trial_result 事件存在，但离线模式下 prediction 为空
+    results = [e for e in events if e.get("event") == "trial_result"]
+    assert len(results) == 1
+    assert results[0]["prediction"] == ""
+    window.stop()
+
+
+def test_command_consumer_receives_trial_result(qapp):
+    """范式在 _finish_trial 调用 command_consumer.on_trial_result。"""
+
+    class FakeConsumer:
+        def __init__(self):
+            self.calls = []
+
+        def on_trial_result(self, result):
+            self.calls.append(result)
+
+    consumer = FakeConsumer()
+    window = _make_window(
+        qapp,
+        stimulus_seconds=2.0,
+        cue_seconds=0.5,
+        feedback_seconds=0.3,
+        trial_order="sequential",
+        command_consumer=consumer,
+    )
+    _start_paused(window)
+
+    # 走一个完整 trial
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    for _ in range(window.stimulus_frames):
+        window._on_frame()
+    # _finish_trial 在 stimulus 结束、进入 feedback 时触发
+    assert window.phase == "feedback"
+    assert len(consumer.calls) == 1
+    assert consumer.calls[0]["target"] == 1
+    window.stop()
