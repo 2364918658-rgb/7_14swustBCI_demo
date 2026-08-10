@@ -304,6 +304,12 @@ class Ch4ParadigmWindow(QWidget):
         # 启动即实测刷新率；异常时 measure_refresh_rate 直接抛 RuntimeError
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
         if self.offline:
+            # 离线采集模式：在构造期固定三参数，调用者再传也覆盖——
+            # 5 s 闪烁 + 1 s 休息 + 随机 cue + 关分析是 spec.md US13 +
+            # 工单 06 离线分析 pipeline 期望的硬约定。"feedback_seconds"
+            # 在离线模式下语义是"休息段"（不播放结果、不响 beep），与在线
+            # 模式下的 0.3 s 反馈是同名不同物的两个相位，命名沿用原字段以
+            # 减少 viewer 侧字段数膨胀，运行时仅用于驱动时序帧数。
             self.stimulus_seconds = 5.0
             self.feedback_seconds = 1.0
             self.trial_order = "random"

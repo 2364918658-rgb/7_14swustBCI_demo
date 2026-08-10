@@ -42,13 +42,20 @@ TELLO_COMMAND_MAP = {
 
 
 class TelloCommander:
-    """Tello SDK 控制端，提供范式 consumer 接口。"""
+    """Tello SDK 控制端，提供范式 consumer 接口。
+
+    Tello SDK 要求任何控制指令之前先发送一次 ``command`` 进入 SDK 模式；
+    本类在 ``__init__`` 末尾自动尝试一次握手，并把成功结果缓存到
+    ``_sdk_mode_active``。后续 ``send_symbol`` 只在缓存未生效时才重试握手，
+    避免每个 trial 多发一条 'command'。
+    """
 
     def __init__(self, address=TELLO_ADDRESS, timeout=10.0):
         self.address = address
         self.timeout = float(timeout)
         self._socket = None
-        self._command_mode = False
+        self._sdk_mode_active = False
+        self.enter_sdk_mode()
 
     def _ensure_socket(self):
         if self._socket is None:
@@ -74,7 +81,7 @@ class TelloCommander:
     def enter_sdk_mode(self):
         """发送 'command' 进入 SDK 模式；失败返回 False。"""
         ok = self._send_command("command")
-        self._command_mode = ok
+        self._sdk_mode_active = ok
         return ok
 
     def send_symbol(self, symbol):
@@ -83,15 +90,20 @@ class TelloCommander:
         if command is None:
             logger.warning("Tello 未知指令符号: %r", symbol)
             return False
-        if not self._command_mode:
+        if not self._sdk_mode_active:
+            # 首次握手失败时再试一次；仍失败则该 trial 指令不发送
             self.enter_sdk_mode()
+            if not self._sdk_mode_active:
+                return False
         return self._send_command(command)
 
     def on_trial_result(self, result):
-        """范式 consumer 接口：result 为 dict，取 predicted 或 target 符号发送。"""
+        """范式 consumer 接口：result 为 dict，取 predicted（缺则 target）符号发送。"""
         symbol = None
         if isinstance(result, dict):
-            symbol = result.get("predicted") or result.get("target")
+            symbol = result.get("predicted")
+            if symbol in (None, "") and result.get("target") is not None:
+                symbol = result.get("target")
             if isinstance(symbol, int) and 1 <= symbol <= len(PARADIGM_SYMBOLS):
                 symbol = PARADIGM_SYMBOLS[symbol - 1]
         if symbol is None:

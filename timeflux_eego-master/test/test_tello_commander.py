@@ -69,11 +69,24 @@ def test_command_map():
 
 def test_enter_sdk_mode_and_send_symbol(fake_tello):
     commander = TelloCommander(address=fake_tello.address, timeout=2.0)
-    assert commander.enter_sdk_mode() is True
+    assert commander._sdk_mode_active is True
     assert commander.send_symbol("C") is True
     commander.close()
 
+    # __init__ 已自动握手一次，再发控制指令
     assert fake_tello.received[:2] == ["command", "forward 50"]
+
+
+def test_sdk_handshake_is_one_shot(fake_tello):
+    """多次 send_symbol 不应重复发 'command'。"""
+    commander = TelloCommander(address=fake_tello.address, timeout=2.0)
+    for symbol in "ABCDEFGH":
+        commander.send_symbol(symbol)
+    commander.close()
+
+    command_count = fake_tello.received.count("command")
+    assert command_count == 1
+    assert len(fake_tello.received) == 1 + 8  # 1 握手 + 8 控制指令
 
 
 def test_on_trial_result_sends_predicted_symbol(fake_tello):
@@ -103,7 +116,71 @@ def test_unknown_symbol_returns_false(fake_tello):
 
 
 def test_send_failure_is_silent(fake_tello):
-    # 绑定到一个不存在的端口，发送失败应静默返回 False 且不抛异常
+    # 绑定到一个不存在的端口，初始化时握手失败应被吞掉，发送时也静默
     commander = TelloCommander(address=("127.0.0.1", 1), timeout=0.1)
+    assert commander._sdk_mode_active is False
     assert commander.send_symbol("A") is False
     commander.close()
+
+
+def test_target_fallback_when_predicted_missing(fake_tello):
+    """predicted 缺失时回退到 target 字段（在线上无识别结果场景）。"""
+    commander = TelloCommander(address=fake_tello.address, timeout=2.0)
+    commander.on_trial_result(
+        {"trial": 1, "target": "D", "predicted": None, "correct": False}
+    )
+    commander.close()
+    assert "back 50" in fake_tello.received
+
+
+def test_end_to_end_paradigm_to_tello_udp(fake_tello):
+    """Ch4ParadigmWindow → TelloCommander → fake UDP 端到端联调。
+
+    走一个 trial 的 cue → stimulus → feedback，验证 _finish_trial 调
+    command_consumer.on_trial_result 时确实把 trial_result 的 predicted
+    符号映射为 UDP 字节发送到 fake_tello。
+    """
+    from PyQt5.QtWidgets import QApplication
+
+    from ssvep_ch4_paradigm import Ch4ParadigmWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    commander = TelloCommander(address=fake_tello.address, timeout=2.0)
+    window = Ch4ParadigmWindow(
+        sampling_rate=1000,
+        refresh_rate=60.0,
+        simulate=True,
+        stimulus_seconds=2.0,
+        cue_seconds=0.5,
+        feedback_seconds=0.3,
+        trial_order="sequential",
+        command_consumer=commander,
+    )
+    window.start()
+    window.frame_timer.stop()
+    window.data_timer.stop()
+    # 跳过 cue，进入刺激段
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    assert window.phase == "stimulus"
+
+    class _R:
+        label = 3
+        frequency = 8.4
+        confidence = 0.9
+        valid = True
+
+    window._last_result = _R()
+    # 走完刺激段进入 feedback → _finish_trial 触发 consumer
+    for _ in range(window.stimulus_frames):
+        window._on_frame()
+    assert window.phase == "feedback"
+
+    window.stop()
+    commander.close()
+
+    # 握手 + 一次 forward 50
+    assert fake_tello.received[:2] == ["command", "forward 50"]
+    # 后续不再有 command 重发
+    assert fake_tello.received.count("command") == 1

@@ -1684,6 +1684,21 @@ class EEGRecorder:
             "eeglab_error": self.eeglab_error,
         }
 
+    @staticmethod
+    def _close_event(active_event, end_index):
+        """Compute EEGLAB event duration in samples.
+
+        ``active_event["latency"]`` is stored 1-based (per EEGLAB convention);
+        ``end_index`` is the 0-based sample index of the next label transition
+        (or the total samples written at flush). Duration = end_index -
+        (latency - 1) so a same-block event resolves to 0 if it never
+        transitioned out before the buffer ended.
+        """
+        if active_event is None:
+            return None
+        active_event["duration"] = end_index - (int(active_event["latency"]) - 1)
+        return active_event
+
     def _write_loop(self):
         previous_label = PARADIGM_LABEL_CODES["none"]
         active_event = None
@@ -1734,11 +1749,8 @@ class EEGRecorder:
                     label = int(extra[0]) if extra else PARADIGM_LABEL_CODES["none"]
                     start_index = self.samples_written
                     if label != previous_label:
-                        if active_event is not None:
-                            active_event["duration"] = start_index - (
-                                int(active_event["latency"]) - 1
-                            )
-                            active_event = None
+                        self._close_event(active_event, start_index)
+                        active_event = None
                         if label != PARADIGM_LABEL_CODES["none"]:
                             active_event = {
                                 "type": label,
@@ -1761,10 +1773,7 @@ class EEGRecorder:
                     self.samples_written += data.shape[0]
                     stream.flush()
                     eeglab_stream.flush()
-                if active_event is not None:
-                    active_event["duration"] = self.samples_written - (
-                        int(active_event["latency"]) - 1
-                    )
+                self._close_event(active_event, self.samples_written)
         except Exception as exc:
             self.error = str(exc)
         finally:
