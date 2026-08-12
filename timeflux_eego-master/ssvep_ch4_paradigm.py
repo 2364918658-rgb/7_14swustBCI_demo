@@ -86,11 +86,16 @@ STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
 IDLE_GRAY = 70
 
-# 刺激区留白：避免全屏时 8 个目标无缝铺满、字母过于拥挤。
-TARGET_GRID_MARGIN = 18
-TARGET_GRID_SPACING = 18
+# 刺激区留白：保留适度外圈空白，并加大各刺激窗口之间的间隙。
+TARGET_GRID_MARGIN = 30
+TARGET_GRID_SPACING = 80
 TARGET_FONT_SCALE = 0.28
+TARGET_SYMBOL_COLOR = "#f8fafc"
+TARGET_SYMBOL_OUTLINE_COLOR = "#111827"
 UI_FONT_FAMILY = "Microsoft YaHei"
+COMPARISON_HISTORY_COLUMNS = 11
+COMPARISON_LABEL_FONT_SIZE = 13
+COMPARISON_VALUE_FONT_SIZE = 13
 
 # 刷新率合理范围：超出则视为读取异常，明确报错
 REFRESH_RATE_MIN = 30.0
@@ -202,6 +207,9 @@ class Ch4FlickerTarget(QWidget):
         self.is_active = False
         # None 表示非刺激段（显示 IDLE_GRAY）；[0,1] 表示采样正弦亮度
         self.brightness = None
+        # 字母颜色固定，不随背景亮度改变；深色描边让浅色背景下仍可读。
+        self.symbol_color = QColor(TARGET_SYMBOL_COLOR)
+        self.symbol_outline_color = QColor(TARGET_SYMBOL_OUTLINE_COLOR)
         self.setMinimumSize(96, 76)
 
     def set_cued(self, is_cued):
@@ -227,7 +235,6 @@ class Ch4FlickerTarget(QWidget):
 
     def paintEvent(self, event):
         value = self._gray_value()
-        text_value = 255 - value if self.is_active else 210
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -240,14 +247,14 @@ class Ch4FlickerTarget(QWidget):
             painter.setPen(QPen(QColor("#fff36a"), border_width))
             painter.drawRect(self.rect().adjusted(inset, inset, -inset, -inset))
 
-        painter.setPen(QColor(text_value, text_value, text_value))
         font_size = max(26, int(min(self.width(), self.height()) * TARGET_FONT_SCALE))
         painter.setFont(QFont(UI_FONT_FAMILY, font_size, QFont.Weight.Bold))
-        painter.drawText(
-            self.rect().adjusted(8, 8, -8, -8),
-            Qt.AlignmentFlag.AlignCenter,
-            self.symbol,
-        )
+        text_rect = self.rect().adjusted(8, 8, -8, -8)
+        # 先画固定深色描边，再画固定浅色字母：仅背景参与闪烁。
+        painter.setPen(QPen(self.symbol_outline_color, max(2, font_size // 12)))
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.symbol)
+        painter.setPen(self.symbol_color)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.symbol)
 
 
 class Ch4ParadigmWindow(QWidget):
@@ -383,31 +390,35 @@ class Ch4ParadigmWindow(QWidget):
         self.comparison_panel = QWidget()
         comparison_layout = QGridLayout(self.comparison_panel)
         comparison_layout.setContentsMargins(0, 0, 0, 0)
-        comparison_layout.setHorizontalSpacing(6)
-        comparison_layout.setVerticalSpacing(2)
+        comparison_layout.setHorizontalSpacing(3)
+        comparison_layout.setVerticalSpacing(0)
         for row, text in enumerate(("目标：", "识别：")):
             label = QLabel(text)
-            label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
+            label.setFont(
+                QFont(UI_FONT_FAMILY, COMPARISON_LABEL_FONT_SIZE, QFont.Weight.Bold)
+            )
             label.setStyleSheet("color:#f4f4f5;")
             comparison_layout.addWidget(label, row, 0)
 
         self.target_history_labels = []
         self.prediction_history_labels = []
-        # 前 7 列为历史记录，最右列为当前 trial。
-        for column in range(8):
+        # 前若干列为历史记录，最右列为当前 trial。
+        for column in range(COMPARISON_HISTORY_COLUMNS + 1):
             target = QLabel("--")
             prediction = QLabel("--")
             for label in (target, prediction):
                 label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                label.setMinimumWidth(24)
-                label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
+                label.setMinimumWidth(20)
+                label.setFont(
+                    QFont(UI_FONT_FAMILY, COMPARISON_VALUE_FONT_SIZE, QFont.Weight.Bold)
+                )
                 label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
             comparison_layout.addWidget(target, 0, column + 1)
             comparison_layout.addWidget(prediction, 1, column + 1)
             comparison_layout.setColumnStretch(column + 1, 1)
             self.target_history_labels.append(target)
             self.prediction_history_labels.append(prediction)
-        self.comparison_panel.setMinimumWidth(330)
+        self.comparison_panel.setMinimumWidth(360)
         self.comparison_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self._refresh_comparison_panel()
         self.phase_label = QLabel("阶段：待机")
@@ -537,15 +548,15 @@ class Ch4ParadigmWindow(QWidget):
         return TARGET_SYMBOLS[self.current_target - 1]
 
     def _set_comparison(self, predicted_label=None, pending=False, waiting=False):
-        """更新最右列的当前 trial，历史列保持最近 7 次完成结果。"""
+        """更新最右列的当前 trial，历史列保持最近完成结果。"""
         self._current_display_prediction = predicted_label
         self._current_display_state = "waiting" if waiting else "pending" if pending else "result"
         self._refresh_comparison_panel()
 
     def _refresh_comparison_panel(self):
-        history = self._comparison_history[-7:]
-        blank_count = 7 - len(history)
-        for index in range(7):
+        history = self._comparison_history[-COMPARISON_HISTORY_COLUMNS:]
+        blank_count = COMPARISON_HISTORY_COLUMNS - len(history)
+        for index in range(COMPARISON_HISTORY_COLUMNS):
             target_label = self.target_history_labels[index]
             prediction_label = self.prediction_history_labels[index]
             if index < blank_count:
@@ -735,7 +746,7 @@ class Ch4ParadigmWindow(QWidget):
         # 上一轮在结果阶段完成；进入新一轮时才从最右“当前列”移入历史区。
         if self._completed_comparison is not None:
             self._comparison_history.append(self._completed_comparison)
-            self._comparison_history = self._comparison_history[-7:]
+            self._comparison_history = self._comparison_history[-COMPARISON_HISTORY_COLUMNS:]
             self._completed_comparison = None
         self.phase = "cue"
         self._phase_frame = 0

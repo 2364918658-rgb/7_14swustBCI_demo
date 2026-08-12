@@ -32,8 +32,12 @@ from PyQt5.QtCore import Qt as QtCore  # noqa: E402
 
 from ssvep_ch4_paradigm import (  # noqa: E402
     CH4_FREQUENCIES,
+    Ch4FlickerTarget,
     Ch4ParadigmWindow,
+    COMPARISON_HISTORY_COLUMNS,
     SimulatedSource,
+    TARGET_GRID_MARGIN,
+    TARGET_GRID_SPACING,
     TARGET_SYMBOLS,
     measure_refresh_rate,
 )
@@ -96,6 +100,33 @@ def test_window_uses_measured_refresh_rate(qapp):
     # 2 s 刺激 @120 Hz -> 240 帧；1 s 休息/结果对比 -> 120 帧
     assert window.stimulus_frames == 240
     assert window.feedback_frames == 120
+
+
+def test_comparison_panel_keeps_configured_history_count(qapp):
+    window = _make_window(qapp)
+    assert len(window.target_history_labels) == COMPARISON_HISTORY_COLUMNS + 1
+    assert len(window.prediction_history_labels) == COMPARISON_HISTORY_COLUMNS + 1
+
+    window._comparison_history = [
+        (index % len(TARGET_SYMBOLS) + 1, None)
+        for index in range(COMPARISON_HISTORY_COLUMNS + 3)
+    ]
+    window.current_target = 1
+    window._set_comparison(waiting=True)
+
+    assert window.target_history_labels[0].text() == "D"
+    assert window.target_history_labels[-2].text() == "F"
+
+
+def test_target_symbol_colours_stay_fixed_when_background_flickers(qapp):
+    target = Ch4FlickerTarget("A", 8.0)
+    expected = (target.symbol_color.name(), target.symbol_outline_color.name())
+
+    target.set_active(True)
+    target.set_brightness(0.0)
+    assert (target.symbol_color.name(), target.symbol_outline_color.name()) == expected
+    target.set_brightness(1.0)
+    assert (target.symbol_color.name(), target.symbol_outline_color.name()) == expected
 
 
 # ---------------- 2. 帧序号推进与亮度来源 ----------------
@@ -338,10 +369,10 @@ def test_target_grid_has_breathing_room(qapp):
     window = _make_window(qapp)
 
     margins = window.target_grid.contentsMargins()
-    assert window.target_grid.spacing() > 0
-    assert margins.left() > 0
-    assert margins.top() > 0
-    assert margins.right() > 0
+    assert window.target_grid.spacing() == TARGET_GRID_SPACING
+    assert margins.left() == TARGET_GRID_MARGIN
+    assert margins.top() == TARGET_GRID_MARGIN
+    assert margins.right() == TARGET_GRID_MARGIN
     assert margins.bottom() > 0
 
 
