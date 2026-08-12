@@ -199,6 +199,76 @@ class EegoDriver:
         return self.eeg_data_buffer[-size:, :], self.bip_data_buffer[-size:, :]
 
 
+class EegoImpedanceReader:
+    """Read reference-channel impedances from an eego impedance stream."""
+
+    def __init__(
+        self,
+        reference_channels=None,
+        amplifier_index=0,
+        connection_retries=10,
+        retry_interval=1,
+    ):
+        self._dll_path = eego.sdk.default_dll()
+        self._factory = None
+        self._amplifier = None
+        self._stream = None
+
+        for attempt in range(1, connection_retries + 1):
+            try:
+                self._factory = eego.glue.factory(self._dll_path, None)
+                amplifiers = self._factory.amplifiers
+                amplifier_count = len(amplifiers)
+                if amplifier_count > 0:
+                    print(f"Found {amplifier_count} amplifier(s): {amplifiers}")
+                self._amplifier = amplifiers[amplifier_index]
+            except IndexError:
+                print(
+                    f"Amplifier {amplifier_index} not found "
+                    f"(attempt {attempt}/{connection_retries}), retrying..."
+                )
+                time.sleep(retry_interval)
+
+            if self._amplifier:
+                print("Connected to amplifier for impedance check")
+                break
+
+        if not self._amplifier:
+            print(f"EEGO SDK DLL: {self._dll_path}")
+            print("Could not find EEG amplifier, is it connected and on?")
+            raise ValueError(
+                "Could not initialize EEG amplifier for impedance check. "
+                "The EEGO SDK did not enumerate any amplifier at the requested index."
+            )
+
+        self._ref_config = self._amplifier.get_default_config(
+            "reference",
+            names=reference_channels,
+        )
+        self.reference_channel_names = [
+            _channel_name(channel) for channel in self._ref_config.channels
+        ]
+        print(f"Impedance mask is {self._ref_config.mask}")
+        self._stream = self._amplifier.open_impedance_stream(self._ref_config.mask)
+
+    def close(self):
+        stream, self._stream = self._stream, None
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+
+    def get_data(self):
+        if self._stream is None:
+            return None
+        buffer = self._stream.get_data()
+        n_samples, n_channels = buffer.shape
+        if n_samples <= 0:
+            return None
+        data = np.fromiter(buffer, dtype=np.float64).reshape(-1, n_channels)
+        del buffer
+        return data
+
+
 def record_eego_data(
         duration_seconds,
         output_dir="./save_dir",

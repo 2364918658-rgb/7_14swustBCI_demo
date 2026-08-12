@@ -17,13 +17,19 @@ import sys
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 MODULE_DIR = Path(__file__).resolve().parents[1]
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
-from eego_online_viewer import CHANNELS_64, EegoSource  # noqa: E402
+from eego_online_viewer import (  # noqa: E402
+    CHANNELS_64,
+    EegoSource,
+    ImpedanceCheckWorker,
+)
+from eego_source import build_reference_mask_names  # noqa: E402
 
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
 CA208_SSVEP_REF_INDICES = [25, 53, 54, 28, 55, 56, 29, 63, 30]
@@ -65,6 +71,28 @@ def test_placeholder_names_fall_back_to_positional_layout(monkeypatch):
 
 def test_ca208_ssvep_channels_use_official_ref_slots():
     assert [CHANNELS_64.index(name) for name in SSVEP_CHANNELS] == CA208_SSVEP_REF_INDICES
+
+
+def test_ca208_mask_names_follow_physical_ref_order():
+    selected = {"PZ", "OZ"}
+    mask_names = build_reference_mask_names(selected)
+    assert len(mask_names) == 64
+    assert mask_names[25] == "PZ"
+    assert mask_names[63] == "OZ"
+    assert sum(name is not None for name in mask_names) == 2
+
+
+def test_impedance_geometric_mean_ignores_invalid_values():
+    data = np.array(
+        [
+            [1000.0, np.nan, -1.0],
+            [4000.0, 9000.0, -2.0],
+        ]
+    )
+    result = ImpedanceCheckWorker._geometric_mean(data)
+    assert result[0] == pytest.approx(2000.0, rel=1e-6)
+    assert result[1] == pytest.approx(9000.0, rel=1e-6)
+    assert np.isnan(result[2])
 
 
 def test_real_names_use_strict_name_mapping(monkeypatch):

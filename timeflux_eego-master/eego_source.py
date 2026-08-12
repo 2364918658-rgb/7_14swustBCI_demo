@@ -28,6 +28,16 @@ CHANNELS_64 = [
 ]
 
 
+def build_reference_mask_names(selected_channels):
+    """Build the 64-slot SDK mask-name list in CA-208 Ref order."""
+    selected = {str(name).strip().upper() for name in selected_channels}
+    layout = {name.upper() for name in CHANNELS_64}
+    unknown = sorted(selected - layout)
+    if unknown:
+        raise ValueError(f"CA-208 布局中不存在通道: {', '.join(unknown)}")
+    return [name if name.upper() in selected else None for name in CHANNELS_64]
+
+
 def resolve_channel_indices(reference_names, requested):
     """把请求的通道名解析为设备数据列索引。
 

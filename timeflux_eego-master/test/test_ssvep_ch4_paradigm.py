@@ -93,9 +93,9 @@ def test_refresh_rate_screen_missing_raises():
 def test_window_uses_measured_refresh_rate(qapp):
     window = _make_window(qapp, refresh_rate=120.0)
     assert window.refresh_rate == 120.0
-    # 2 s 刺激 @120 Hz -> 240 帧；0.3 s 反馈 -> 36 帧
+    # 2 s 刺激 @120 Hz -> 240 帧；1 s 休息/结果对比 -> 120 帧
     assert window.stimulus_frames == 240
-    assert window.feedback_frames == 36
+    assert window.feedback_frames == 120
 
 
 # ---------------- 2. 帧序号推进与亮度来源 ----------------
@@ -157,7 +157,7 @@ def test_state_machine_durations_and_trial_count(qapp):
         qapp,
         stimulus_seconds=2.0,
         cue_seconds=0.5,
-        feedback_seconds=0.3,
+        feedback_seconds=2.0,
         trial_order="sequential",
     )
     _start_paused(window)
@@ -213,12 +213,12 @@ def test_simulated_source_shapes_and_continuity():
     assert noise is not None and noise.shape[1] == 9
 
 
-def test_target_config_matches_paper():
-    # 8 目标：8.0~9.4 Hz、0.2 Hz 间隔，符号 A~H
+def test_target_config_uses_integer_frequencies():
+    # 8 目标：8~15 Hz、1 Hz 间隔，符号 A~H
     assert len(CH4_FREQUENCIES) == 8
     assert CH4_FREQUENCIES[0] == pytest.approx(8.0)
-    assert CH4_FREQUENCIES[-1] == pytest.approx(9.4)
-    assert np.allclose(np.diff(CH4_FREQUENCIES), 0.2)
+    assert CH4_FREQUENCIES[-1] == pytest.approx(15.0)
+    assert np.allclose(np.diff(CH4_FREQUENCIES), 1.0)
     assert TARGET_SYMBOLS == list("ABCDEFGH")
 
 

@@ -13,9 +13,9 @@
 3. 刷新率 R 启动时从 QScreen 实测；读不到或明显异常（<30 或 >240 Hz）
    时明确报错，不静默假设 60 Hz（可用 --refresh-rate 显式覆盖，供无头
    测试或特殊环境使用，覆盖值同样接受范围校验）；
-4. trial 时序对齐论文：提示（cue，黄色三角标记目标，默认 1 s，兼作
+4. trial 时序：提示（cue，黄色边框标记目标，默认 2 s，兼作
    注视转移与眼部缓冲）→ 注视闪烁 2 s（--stimulus-seconds 可切 3 s）
-   → 0.3 s 反馈。每个 trial 在刺激段结束时输出一个识别结果；
+   → 1 s 休息/结果对比。每个 trial 在刺激段结束时输出一个识别结果；
 5. 识别使用 OnlineSSVEPAnalyzer 的 SCCA 后端（标准 CCA，基频+二次谐波
    参考信号），识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）。trial 结束
    时取窗尾数据的最后一次判定结果，不做滑动投票；
@@ -42,11 +42,11 @@ except Exception:
     eego_record = None
 
 import numpy as np
-from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
 
 logger = logging.getLogger(__name__)
 
-from PyQt5.QtGui import QColor, QFont, QGuiApplication, QPainter
+from PyQt5.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -58,6 +58,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -74,10 +75,12 @@ from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E
 
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
 
-# 论文第 4 章刺激参数：8 目标，8.0~9.4 Hz，0.2 Hz 间隔，相位统一 0
-CH4_FREQUENCIES = np.round(np.arange(8.0, 9.4 + 1e-9, 0.2), 1)
+# 8 目标刺激频率：8~15 Hz，1 Hz 间隔，相位统一 0
+CH4_FREQUENCIES = np.arange(8.0, 16.0, 1.0, dtype=np.float64)
 TARGET_PHASE = 0.0
 TARGET_SYMBOLS = list("ABCDEFGH")
+PARADIGM_LABEL_NONE = 0
+SSVEP_LABEL_BASE = 200
 
 STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
@@ -87,6 +90,7 @@ IDLE_GRAY = 70
 TARGET_GRID_MARGIN = 18
 TARGET_GRID_SPACING = 18
 TARGET_FONT_SCALE = 0.28
+UI_FONT_FAMILY = "Microsoft YaHei"
 
 # 刷新率合理范围：超出则视为读取异常，明确报错
 REFRESH_RATE_MIN = 30.0
@@ -230,24 +234,17 @@ class Ch4FlickerTarget(QWidget):
         painter.fillRect(self.rect(), QColor(value, value, value))
 
         if self.is_cued:
-            # 黄色倒三角 cue 标记
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#fff36a"))
-            cx = self.width() // 2
-            arrow_half_width = max(10, int(self.width() * 0.055))
-            arrow_top = max(6, int(self.height() * 0.06))
-            arrow_height = max(18, int(self.height() * 0.22))
-            painter.drawPolygon(
-                QPoint(cx - arrow_half_width, arrow_top),
-                QPoint(cx + arrow_half_width, arrow_top),
-                QPoint(cx, arrow_top + arrow_height),
-            )
+            border_width = max(4, int(min(self.width(), self.height()) * 0.025))
+            inset = max(2, border_width // 2)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#fff36a"), border_width))
+            painter.drawRect(self.rect().adjusted(inset, inset, -inset, -inset))
 
         painter.setPen(QColor(text_value, text_value, text_value))
         font_size = max(26, int(min(self.width(), self.height()) * TARGET_FONT_SCALE))
-        painter.setFont(QFont("Times New Roman", font_size, QFont.Weight.Bold))
+        painter.setFont(QFont(UI_FONT_FAMILY, font_size, QFont.Weight.Bold))
         painter.drawText(
-            self.rect().adjusted(8, int(self.height() * 0.18), -8, -8),
+            self.rect().adjusted(8, 8, -8, -8),
             Qt.AlignmentFlag.AlignCenter,
             self.symbol,
         )
@@ -278,11 +275,11 @@ class Ch4ParadigmWindow(QWidget):
         simulate=True,
         refresh_rate=None,
         stimulus_seconds=2.0,
-        # 默认 1 s：cue 段承担「注视转移 + 眼部缓冲」功能（2026-08-04 与
+        # 默认 2 s：cue 段承担「注视转移 + 眼部缓冲」功能（2026-08-04 与
         # 用户确认的实机决策）。论文 cue 本来就是提示期，延长属论文内手段；
-        # 输出周期 = cue 1 s + 刺激 2 s + 反馈 0.3 s = 3.3 s
-        cue_seconds=1.0,
-        feedback_seconds=0.3,
+        # 输出周期 = cue 2 s + 刺激 2 s + 休息/结果对比 1 s = 5 s
+        cue_seconds=2.0,
+        feedback_seconds=1.0,
         trial_order="random",
         backend="scca",
         max_trials=None,
@@ -310,10 +307,10 @@ class Ch4ParadigmWindow(QWidget):
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
         if self.offline:
             # 离线采集模式：在构造期固定三参数，调用者再传也覆盖——
-            # 5 s 闪烁 + 1 s 休息 + 随机 cue + 关分析是 spec.md US13 +
+            # 5 s 闪烁 + 1 s 休息 + 随机 cue + 关分析是当前系统约定；
             # 工单 06 离线分析 pipeline 期望的硬约定。"feedback_seconds"
             # 在离线模式下语义是"休息段"（不播放结果、不响 beep），与在线
-            # 模式下的 0.3 s 反馈是同名不同物的两个相位，命名沿用原字段以
+            # 模式下的 1 s 结果对比是同名不同物的两个相位，命名沿用原字段以
             # 减少 viewer 侧字段数膨胀，运行时仅用于驱动时序帧数。
             self.stimulus_seconds = 5.0
             self.feedback_seconds = 1.0
@@ -348,12 +345,15 @@ class Ch4ParadigmWindow(QWidget):
         self.current_target = None  # 1~8
         self.total_trials = 0
         self.correct_trials = 0
-        self.output_symbols = ""
         self.phase = "idle"
         self._phase_frame = 0  # 当前阶段已经过的帧数
         self.frame_n = -1  # 刺激段帧序号 n（首帧为 0）
         self._last_result = None  # 刺激段内最近一次有效判定（窗尾判定用）
         self._sequential_next = 0
+        self._comparison_history = []
+        self._completed_comparison = None
+        self._current_display_prediction = None
+        self._current_display_state = "result"
 
         self.targets = []
         self._build_ui()
@@ -373,20 +373,49 @@ class Ch4ParadigmWindow(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 10, 14, 14)
         root.setSpacing(8)
-        self.setStyleSheet("background:#030305; color:#f4f4f5;")
+        self.setStyleSheet(
+            f"background:#030305; color:#f4f4f5; font-family:{UI_FONT_FAMILY};"
+        )
 
-        top = QHBoxLayout()
-        self.output_label = QLabel("输出：>")
-        self.output_label.setFont(QFont("Consolas", 16, QFont.Weight.Bold))
-        self.output_label.setMinimumWidth(180)
+        top = QGridLayout()
+        top.setHorizontalSpacing(12)
+        top.setVerticalSpacing(3)
+        self.comparison_panel = QWidget()
+        comparison_layout = QGridLayout(self.comparison_panel)
+        comparison_layout.setContentsMargins(0, 0, 0, 0)
+        comparison_layout.setHorizontalSpacing(6)
+        comparison_layout.setVerticalSpacing(2)
+        for row, text in enumerate(("目标：", "识别：")):
+            label = QLabel(text)
+            label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
+            label.setStyleSheet("color:#f4f4f5;")
+            comparison_layout.addWidget(label, row, 0)
+
+        self.target_history_labels = []
+        self.prediction_history_labels = []
+        # 前 7 列为历史记录，最右列为当前 trial。
+        for column in range(8):
+            target = QLabel("--")
+            prediction = QLabel("--")
+            for label in (target, prediction):
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setMinimumWidth(24)
+                label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
+                label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
+            comparison_layout.addWidget(target, 0, column + 1)
+            comparison_layout.addWidget(prediction, 1, column + 1)
+            comparison_layout.setColumnStretch(column + 1, 1)
+            self.target_history_labels.append(target)
+            self.prediction_history_labels.append(prediction)
+        self.comparison_panel.setMinimumWidth(330)
+        self.comparison_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self._refresh_comparison_panel()
         self.phase_label = QLabel("阶段：待机")
-        self.phase_label.setFont(QFont("Microsoft YaHei", 15, QFont.Weight.Bold))
+        self.phase_label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
         self.result_label = QLabel("结果：--")
-        self.result_label.setFont(QFont("Microsoft YaHei", 13))
+        self.result_label.setFont(QFont(UI_FONT_FAMILY, 13))
         self.accuracy_label = QLabel("正确率：--")
-        self.accuracy_label.setFont(QFont("Microsoft YaHei", 12))
-        self.refresh_label = QLabel(f"R={self.refresh_rate:.1f} Hz")
-        self.refresh_label.setFont(QFont("Microsoft YaHei", 12))
+        self.accuracy_label.setFont(QFont(UI_FONT_FAMILY, 12))
 
         self.srate_box = QSpinBox()
         self.srate_box.setRange(128, 5000)
@@ -419,17 +448,23 @@ class Ch4ParadigmWindow(QWidget):
         self.fullscreen_button.setToolTip("切换全屏；全屏状态下按 Esc 或再次点击退出")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
 
-        top.addWidget(self.output_label, 2)
-        top.addWidget(self.phase_label, 2)
-        top.addWidget(self.result_label, 2)
-        top.addWidget(self.accuracy_label, 1)
-        top.addWidget(self.refresh_label, 1)
-        top.addStretch(1)
-        top.addWidget(QLabel("采样率"))
-        top.addWidget(self.srate_box)
-        top.addWidget(QLabel("量程"))
-        top.addWidget(self.range_box)
-        top.addWidget(self.simulate_box)
+        for label in (
+            self.phase_label,
+            self.result_label,
+            self.accuracy_label,
+        ):
+            label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+        top.addWidget(self.comparison_panel, 0, 0, 2, 1)
+        top.addWidget(self.phase_label, 0, 1)
+        top.addWidget(self.result_label, 0, 2)
+        top.addWidget(self.accuracy_label, 1, 2)
+        top.addWidget(QLabel("采样率"), 0, 3)
+        top.addWidget(self.srate_box, 0, 4)
+        top.addWidget(QLabel("量程"), 1, 3)
+        top.addWidget(self.range_box, 1, 4)
+        top.addWidget(self.simulate_box, 0, 5)
         if self.external_source is not None and self.external_simulated:
             sim_hint = QLabel("模拟随机数据，识别率无意义")
             sim_hint.setStyleSheet("color:#e3b341;")
@@ -437,19 +472,22 @@ class Ch4ParadigmWindow(QWidget):
                 "viewer 的模拟源是随机噪声，不知道 cue 目标，"
                 "此路径仅用于验证界面与数据链路"
             )
-            top.addWidget(sim_hint)
-        top.addWidget(self.start_button)
-        top.addWidget(self.stop_button)
-        top.addWidget(self.fullscreen_button)
+            top.addWidget(sim_hint, 1, 5)
+        top.addWidget(self.start_button, 0, 6)
+        top.addWidget(self.stop_button, 0, 7)
+        top.addWidget(self.fullscreen_button, 1, 6, 1, 2)
+        top.setColumnMinimumWidth(0, 280)
+        top.setColumnStretch(0, 3)
+        top.setColumnStretch(1, 2)
+        top.setColumnStretch(2, 2)
         root.addLayout(top)
         # 保留顶栏引用，便于显式保证普通模式和全屏模式下都始终可见。
         self._top_bar_layout = top
         self._top_bar_widgets = [
-            self.output_label,
+            self.comparison_panel,
             self.phase_label,
             self.result_label,
             self.accuracy_label,
-            self.refresh_label,
             self.srate_box,
             self.range_box,
             self.simulate_box,
@@ -485,6 +523,81 @@ class Ch4ParadigmWindow(QWidget):
 
         self._is_fullscreen = False
         self._top_bar_visible = True
+        self._windowed_size = QSize(self.size())
+
+    def _current_paradigm_label(self, phase=None):
+        phase = self.phase if phase is None else phase
+        if phase == "stimulus" and self.current_target is not None:
+            return SSVEP_LABEL_BASE + int(self.current_target)
+        return PARADIGM_LABEL_NONE
+
+    def _current_target_symbol(self):
+        if self.current_target is None:
+            return "--"
+        return TARGET_SYMBOLS[self.current_target - 1]
+
+    def _set_comparison(self, predicted_label=None, pending=False, waiting=False):
+        """更新最右列的当前 trial，历史列保持最近 7 次完成结果。"""
+        self._current_display_prediction = predicted_label
+        self._current_display_state = "waiting" if waiting else "pending" if pending else "result"
+        self._refresh_comparison_panel()
+
+    def _refresh_comparison_panel(self):
+        history = self._comparison_history[-7:]
+        blank_count = 7 - len(history)
+        for index in range(7):
+            target_label = self.target_history_labels[index]
+            prediction_label = self.prediction_history_labels[index]
+            if index < blank_count:
+                target_label.setText("--")
+                prediction_label.setText("--")
+                target_label.setStyleSheet("color:#667085;")
+                prediction_label.setStyleSheet("color:#667085;")
+                continue
+            target, predicted = history[index - blank_count]
+            target_label.setText(TARGET_SYMBOLS[target - 1])
+            if predicted is None:
+                prediction_label.setText("--")
+                prediction_label.setStyleSheet("color:#f97066;")
+            else:
+                prediction_label.setText(TARGET_SYMBOLS[predicted - 1])
+                prediction_label.setStyleSheet(
+                    "color:#4ade80;" if predicted == target else "color:#f97066;"
+                )
+            target_label.setStyleSheet("color:#d0d5dd;")
+
+        target_label = self.target_history_labels[-1]
+        prediction_label = self.prediction_history_labels[-1]
+        if self.current_target is None:
+            target_label.setText("--")
+            prediction_label.setText("--")
+            target_label.setStyleSheet("color:#f4f4f5;")
+            prediction_label.setStyleSheet("color:#f4f4f5;")
+            self.comparison_panel.setToolTip("当前写入 paradigm_label：0")
+            return
+
+        target_label.setText(TARGET_SYMBOLS[self.current_target - 1])
+        target_label.setStyleSheet("color:#e3b341;")
+        frequency = self.frequencies[self.current_target - 1]
+        self.comparison_panel.setToolTip(
+            f"当前写入 paradigm_label：{self._current_paradigm_label()} | "
+            f"目标 {target_label.text()} | {frequency:.1f} Hz"
+        )
+        if self._current_display_state == "waiting":
+            prediction_label.setText("--")
+            prediction_label.setStyleSheet("color:#e3b341;")
+        elif self._current_display_state == "pending":
+            prediction_label.setText("…")
+            prediction_label.setStyleSheet("color:#e3b341;")
+        elif self._current_display_prediction is None:
+            prediction_label.setText("--")
+            prediction_label.setStyleSheet("color:#f97066;")
+        else:
+            predicted = self._current_display_prediction
+            prediction_label.setText(TARGET_SYMBOLS[predicted - 1])
+            prediction_label.setStyleSheet(
+                "color:#4ade80;" if predicted == self.current_target else "color:#f97066;"
+            )
 
     def _set_top_bar_visible(self, visible):
         self._top_bar_visible = visible
@@ -500,6 +613,7 @@ class Ch4ParadigmWindow(QWidget):
     def enter_fullscreen(self):
         if self._is_fullscreen:
             return
+        self._windowed_size = self.size()
         self._is_fullscreen = True
         self._set_top_bar_visible(True)
         self.fullscreen_button.setText("退出全屏")
@@ -512,8 +626,7 @@ class Ch4ParadigmWindow(QWidget):
         self._set_top_bar_visible(True)
         self.fullscreen_button.setText("全屏")
         self.showNormal()
-        # 退出时不保存几何，回到默认 1280x820 居中
-        self.resize(1280, 820)
+        self.resize(self._windowed_size)
 
     def keyPressEvent(self, event):
         if self._is_fullscreen and event.key() == Qt.Key.Key_Escape:
@@ -563,11 +676,14 @@ class Ch4ParadigmWindow(QWidget):
         self.started = True
         self.total_trials = 0
         self.correct_trials = 0
-        self.output_symbols = ""
         self._sequential_next = 0
-        self.result_label.setText("结果：数据积累中")
+        self._comparison_history.clear()
+        self._completed_comparison = None
+        self._current_display_prediction = None
+        self._current_display_state = "result"
+        self.result_label.setText("结果：--")
         self.accuracy_label.setText("正确率：--")
-        self.output_label.setText("输出：>")
+        self._set_comparison()
         self.frame_timer.start(self._frame_interval_ms)
         self.data_timer.start(25)
         self._enter_cue()
@@ -582,6 +698,7 @@ class Ch4ParadigmWindow(QWidget):
         self.phase = "idle"
         self.phase_label.setText("阶段：已停止")
         self.result_label.setText("结果：--")
+        self._set_comparison()
         for target in self.targets:
             target.set_cued(False)
             target.set_active(False)
@@ -596,6 +713,10 @@ class Ch4ParadigmWindow(QWidget):
 
     def _emit_phase_event(self, phase):
         """向宿主广播范式事件（供 viewer 写 paradigm_label / events.csv）。"""
+        if phase in ("cue", "stimulus"):
+            self._set_comparison(
+                waiting=(phase == "cue"), pending=(phase == "stimulus")
+            )
         self.event_occurred.emit(
             {
                 "event": phase,
@@ -611,10 +732,17 @@ class Ch4ParadigmWindow(QWidget):
     def _enter_cue(self):
         if not self.started:
             return
+        # 上一轮在结果阶段完成；进入新一轮时才从最右“当前列”移入历史区。
+        if self._completed_comparison is not None:
+            self._comparison_history.append(self._completed_comparison)
+            self._comparison_history = self._comparison_history[-7:]
+            self._completed_comparison = None
         self.phase = "cue"
         self._phase_frame = 0
         self.current_target = self._pick_next_target()
         self._last_result = None
+        self.result_label.setText("结果：--")
+        self._set_comparison(waiting=True)
         symbol = TARGET_SYMBOLS[self.current_target - 1]
         frequency = self.frequencies[self.current_target - 1]
         self.phase_label.setText(
@@ -631,6 +759,8 @@ class Ch4ParadigmWindow(QWidget):
         # 帧序号 n 从刺激段开始计数，首帧为 0
         self.frame_n = -1
         self._last_result = None
+        self.result_label.setText("结果：--")
+        self._set_comparison(pending=True)
         if self.analyzer is not None:
             # 丢弃刺激前数据，识别窗只装本 trial 的刺激段数据
             self.analyzer.reset()
@@ -640,7 +770,7 @@ class Ch4ParadigmWindow(QWidget):
             f"阶段：刺激 | 请看 {symbol}（{frequency:.1f} Hz）"
         )
         for index, target in enumerate(self.targets, start=1):
-            # 黄色箭头只用于提示阶段；闪烁开始时立即隐藏。
+            # 黄色边框只用于提示阶段；闪烁开始时立即隐藏。
             target.set_cued(False)
             target.set_active(True)
         self._emit_phase_event("stimulus")
@@ -695,17 +825,20 @@ class Ch4ParadigmWindow(QWidget):
         if result is None:
             return
         if not result.valid:
-            self.result_label.setText("结果：数据积累中")
+            if self.phase == "stimulus":
+                self.result_label.setText("结果：--")
+            return
+        if self.phase != "stimulus":
             return
 
         symbol = TARGET_SYMBOLS[result.label - 1]
-        self.result_label.setText(
+        result_text = (
             f"结果：{symbol} | {result.frequency:.1f} Hz "
             f"置信度 {result.confidence:.2f}"
         )
-        if self.phase == "stimulus":
-            # 刺激段内保留最近一次判定，trial 结束即取窗尾数据判定结果
-            self._last_result = result
+        self.result_label.setText(result_text)
+        # 刺激段内保留最近一次判定，trial 结束即取窗尾数据判定结果
+        self._last_result = result
 
     def _finish_trial(self):
         if self.current_target is None:
@@ -719,19 +852,20 @@ class Ch4ParadigmWindow(QWidget):
             predicted_label = self._last_result.label
             predicted_symbol = TARGET_SYMBOLS[predicted_label - 1]
             correct = predicted_label == target_label
+            self._set_comparison(predicted_label)
             if correct:
                 self.correct_trials += 1
                 QApplication.beep()  # 识别正确发声反馈
-            self.output_symbols += predicted_symbol
-            self.output_label.setText(f"输出：>{self.output_symbols}")
             self.phase_label.setText(
                 f"阶段：反馈 | 目标 {target_symbol}，识别 {predicted_symbol}"
             )
         elif self.offline:
             correct = False
+            self._set_comparison()
             self.phase_label.setText(f"阶段：休息 | 目标 {target_symbol}")
         else:
             correct = False
+            self._set_comparison()
             self.phase_label.setText(
                 f"阶段：反馈 | 目标 {target_symbol}，无有效识别"
             )
@@ -741,6 +875,9 @@ class Ch4ParadigmWindow(QWidget):
             self.accuracy_label.setText(
                 f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
             )
+
+        self._completed_comparison = (target_label, predicted_label)
+        self._set_comparison(predicted_label)
 
         if self.on_trial_result is not None:
             self.on_trial_result(
@@ -803,8 +940,8 @@ def main():
         default=2.0,
         help="注视闪烁时长（论文默认 2 s，可切 3 s）",
     )
-    parser.add_argument("--cue-seconds", type=float, default=1.0)
-    parser.add_argument("--feedback-seconds", type=float, default=0.3)
+    parser.add_argument("--cue-seconds", type=float, default=2.0)
+    parser.add_argument("--feedback-seconds", type=float, default=1.0)
     parser.add_argument(
         "--trial-order", choices=["random", "sequential"], default="random"
     )
@@ -818,7 +955,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setStyleSheet(
-        "QWidget { font-family: Microsoft YaHei, Arial; font-size: 13px; }"
+        f"QWidget {{ font-family: {UI_FONT_FAMILY}, Arial; font-size: 13px; }}"
         "QPushButton { padding: 6px 12px; }"
         "QSpinBox, QComboBox { padding: 4px; }"
     )

@@ -41,8 +41,8 @@ from eeglab_set_exporter import (
     write_eeglab_set,
 )
 
-from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
+from PyQt5.QtCore import QObject, QRect, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -76,15 +76,19 @@ from eeglab_set_exporter import (
     write_eeglab_set,
 )
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer
-from eego_source import CHANNELS_64, resolve_channel_indices
+from eego_source import (
+    CHANNELS_64,
+    build_reference_mask_names,
+    resolve_channel_indices,
+)
 from ssvep_ch4_paradigm import Ch4ParadigmWindow
 
 
 # Normalized positions in a head-shaped map. They are for UI selection only;
-# physical channel selection still follows CHANNELS_64 order.
+# physical channel selection follows the eego SDK reference-channel order.
 CHANNEL_POSITIONS = {
     "FP1": (0.42, 0.12), "FPZ": (0.50, 0.08), "FP2": (0.58, 0.12),
-    "AF7": (0.25, 0.22), "AF3": (0.34, 0.20), "AF4": (0.66, 0.20), "AF8": (0.75, 0.22),
+    "AF7": (0.24, 0.20), "AF3": (0.34, 0.20), "AF4": (0.66, 0.20), "AF8": (0.76, 0.20),
     "F7": (0.22, 0.30), "F5": (0.30, 0.30), "F3": (0.38, 0.30), "F1": (0.46, 0.30),
     "FZ": (0.50, 0.30), "F2": (0.54, 0.30), "F4": (0.62, 0.30), "F6": (0.70, 0.30), "F8": (0.78, 0.30),
     "FT7": (0.18, 0.40), "FC5": (0.29, 0.40), "FC3": (0.37, 0.40), "FC1": (0.45, 0.40),
@@ -121,6 +125,9 @@ PARADIGM_LABEL_CODES = {
     "mi_right_imagery": 402,
 }
 
+IMPEDANCE_GOOD_OHM = 10000.0
+IMPEDANCE_OPEN_OHM = 1000000.0
+
 DEFAULT_DISPLAY_FILTER_SETTINGS = {
     "enabled": True,
     "highpass_enabled": True,
@@ -153,14 +160,76 @@ def paradigm_label_code(event):
     return PARADIGM_LABEL_CODES["none"]
 
 
+class ElectrodeButton(QPushButton):
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self._bg = "#ffffff"
+        self._fg = "#263238"
+        self._border = "#98a2b3"
+        self.setCheckable(True)
+        self.setFlat(True)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_colors(self, bg, fg, border):
+        self._bg = bg
+        self._fg = fg
+        self._border = border
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(QColor(self._bg))
+        border = QColor("#1f77b4" if self.underMouse() else self._border)
+        pen_width = 2 if self.isChecked() or self.underMouse() else 1
+        painter.setPen(QPen(border, pen_width))
+        painter.drawEllipse(self.rect().adjusted(1, 1, -2, -2))
+
+        lines = [line for line in self.text().splitlines() if line]
+        if not lines:
+            return
+        font_size = self._fit_font_size(lines)
+        font = QFont("Arial", font_size)
+        painter.setFont(font)
+        painter.setPen(QColor(self._fg))
+        metrics = QFontMetrics(font)
+        line_height = metrics.height()
+        total_height = line_height * len(lines)
+        y = max(0, (self.height() - total_height) // 2)
+        for line in lines:
+            painter.drawText(
+                0,
+                y,
+                self.width(),
+                line_height,
+                Qt.AlignmentFlag.AlignCenter,
+                line,
+            )
+            y += line_height
+
+    def _fit_font_size(self, lines):
+        diameter = max(1, min(self.width(), self.height()))
+        size = max(6, round(diameter * (0.36 if len(lines) == 1 else 0.24)))
+        max_width = max(1, self.width() - 6)
+        max_height = max(1, round(self.height() * 0.78))
+        while size > 5:
+            metrics = QFontMetrics(QFont("Arial", size))
+            text_width = max(metrics.horizontalAdvance(line) for line in lines)
+            text_height = metrics.height() * len(lines)
+            if text_width <= max_width and text_height <= max_height:
+                return size
+            size -= 1
+        return size
+
+
 class ElectrodeMap(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(720, 520)
         self.buttons = {}
+        self.impedance_values = None
         for channel in CHANNELS_64:
-            button = QPushButton(channel, self)
-            button.setCheckable(True)
+            button = ElectrodeButton(channel, self)
             button.setToolTip(channel)
             button.toggled.connect(self.update)
             self.buttons[channel] = button
@@ -173,42 +242,72 @@ class ElectrodeMap(QWidget):
         self.update()
 
     def _layout_buttons(self):
-        scale = min(self.width() / 1100.0, self.height() / 610.0)
-        button_width = max(28, min(72, round(46 * scale)))
-        button_height = max(22, min(52, round(34 * scale)))
-        font_size = max(7, min(12, round(9 * scale)))
-        margin = max(24, round(min(self.width(), self.height()) * 0.065))
-        width = self.width() - margin * 2
-        height = self.height() - margin * 2
+        map_rect = self._map_rect()
+        scale = min(map_rect.width() / 1100.0, map_rect.height() / 650.0)
+        nearest_spacing = self._nearest_channel_spacing(map_rect)
+        diameter = max(30, round(min(48 * scale, nearest_spacing * 0.92)))
         for channel, button in self.buttons.items():
-            button.setFixedSize(button_width, button_height)
-            button.setFont(QFont("Arial", font_size))
+            button.setFixedSize(diameter, diameter)
             x_norm, y_norm = CHANNEL_POSITIONS[channel]
-            x = margin + x_norm * width - button.width() / 2
-            y = margin + y_norm * height - button.height() / 2
+            x = map_rect.left() + x_norm * map_rect.width() - button.width() / 2
+            y = map_rect.top() + y_norm * map_rect.height() - button.height() / 2
             button.move(int(x), int(y))
+
+    def _map_rect(self):
+        width = max(1, self.width())
+        height = max(1, self.height())
+        margin = max(14, round(min(width, height) * 0.025))
+        available_width = max(1, width - margin * 2)
+        available_height = max(1, height - margin * 2)
+        aspect_ratio = 1.70
+        map_width = min(available_width, int(available_height * aspect_ratio))
+        map_height = min(available_height, int(map_width / aspect_ratio))
+        left = (width - map_width) // 2
+        top = (height - map_height) // 2
+        return QRect(left, top, map_width, map_height)
+
+    @staticmethod
+    def _nearest_channel_spacing(map_rect):
+        points = [
+            (
+                map_rect.left() + x_norm * map_rect.width(),
+                map_rect.top() + y_norm * map_rect.height(),
+            )
+            for x_norm, y_norm in CHANNEL_POSITIONS.values()
+        ]
+        nearest = float("inf")
+        for index, first in enumerate(points):
+            for second in points[index + 1:]:
+                distance = math.hypot(first[0] - second[0], first[1] - second[1])
+                if distance < nearest:
+                    nearest = distance
+        return nearest if np.isfinite(nearest) else 40.0
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         painter.fillRect(self.rect(), QColor("#f7f8fb"))
 
-        side_margin = max(36, round(min(self.width(), self.height()) * 0.115))
-        top_margin = max(22, round(self.height() * 0.045))
-        bottom_margin = max(28, round(self.height() * 0.06))
-        head_rect = self.rect().adjusted(side_margin, top_margin, -side_margin, -bottom_margin)
-        painter.setPen(QPen(QColor("#1f2933"), 2))
+        map_rect = self._map_rect()
+        head_rect = map_rect.adjusted(
+            round(map_rect.width() * 0.02),
+            round(map_rect.height() * 0.05),
+            -round(map_rect.width() * 0.02),
+            -round(map_rect.height() * 0.03),
+        )
+        pen_width = max(1, round(min(map_rect.width(), map_rect.height()) / 420))
+        painter.setPen(QPen(QColor("#1f2933"), pen_width))
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(head_rect)
 
-        nose_x = self.width() // 2
+        nose_x = head_rect.center().x()
         nose_width = max(18, round(head_rect.width() * 0.035))
         nose_base_y = head_rect.top() + 4
         nose_tip_y = max(4, head_rect.top() - max(12, round(head_rect.height() * 0.04)))
         painter.drawLine(nose_x - nose_width, nose_base_y, nose_x, nose_tip_y)
         painter.drawLine(nose_x + nose_width, nose_base_y, nose_x, nose_tip_y)
 
-        ear_y = self.height() // 2
+        ear_y = head_rect.center().y()
         ear_width = max(28, round(head_rect.width() * 0.06))
         ear_height = max(54, round(head_rect.height() * 0.17))
         painter.drawEllipse(
@@ -228,29 +327,58 @@ class ElectrodeMap(QWidget):
 
     def _update_button_styles(self):
         for channel, button in self.buttons.items():
-            if button.isChecked():
-                bg = "#1f77b4"
-                fg = "#ffffff"
-                border = "#155a8a"
+            if self.impedance_values is not None:
+                bg, fg, border = self._impedance_colors(
+                    self.impedance_values.get(channel)
+                )
+                if button.isChecked():
+                    border = "#155a8a"
             else:
-                bg = "#ffffff"
-                fg = "#263238"
-                border = "#98a2b3"
-            radius = max(8, button.height() // 2)
-            button.setStyleSheet(
-                "QPushButton {"
-                f"background:{bg}; color:{fg}; border:1px solid {border};"
-                f"border-radius:{radius}px; padding:0;"
-                "}"
-                "QPushButton:hover { border:2px solid #1f77b4; }"
-            )
+                if button.isChecked():
+                    bg = "#1f77b4"
+                    fg = "#ffffff"
+                    border = "#155a8a"
+                else:
+                    bg = "#ffffff"
+                    fg = "#263238"
+                    border = "#98a2b3"
+            button.set_colors(bg, fg, border)
+
+    @staticmethod
+    def _format_impedance(value):
+        if value is None or not np.isfinite(value) or value >= IMPEDANCE_OPEN_OHM:
+            return "∞"
+        if value >= 1000.0:
+            return f"{value / 1000.0:.0f}kΩ"
+        return f"{value:.0f}Ω"
+
+    @staticmethod
+    def _impedance_colors(value):
+        if value is None or not np.isfinite(value) or value >= IMPEDANCE_OPEN_OHM:
+            return "#ffffff", "#263238", "#98a2b3"
+        if value <= IMPEDANCE_GOOD_OHM:
+            return "#188038", "#ffffff", "#0f5f28"
+        return "#fdd663", "#1f2933", "#d99a00"
+
+    def set_impedances(self, impedances):
+        self.impedance_values = dict(impedances) if impedances is not None else None
+        for channel, button in self.buttons.items():
+            if self.impedance_values is None:
+                button.setText(channel)
+                button.setToolTip(channel)
+                continue
+            value = self.impedance_values.get(channel)
+            formatted = self._format_impedance(value)
+            button.setText(f"{channel}\n{formatted}")
+            button.setToolTip(f"{channel}: {formatted}")
+        self._update_button_styles()
+        self.update()
 
     def selected_channels(self):
         return [name for name in CHANNELS_64 if self.buttons[name].isChecked()]
 
     def selected_mask_names(self):
-        selected = set(self.selected_channels())
-        return [name if name in selected else None for name in CHANNELS_64]
+        return build_reference_mask_names(self.selected_channels())
 
     def set_selected(self, channels):
         selected = set(channels)
@@ -262,26 +390,36 @@ class ElectrodeMap(QWidget):
 class ChannelSelectionDialog(QDialog):
     def __init__(self, selected_channels, parent=None):
         super().__init__(parent)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+        self._impedance_thread = None
+        self._impedance_worker = None
+        self._dialog_scale = None
+        self._base_dialog_font = QFont(self.font())
+        self._base_dialog_font_size = self._base_dialog_font.pointSizeF()
+        if self._base_dialog_font_size <= 0:
+            self._base_dialog_font_size = 10.0
         self.setWindowTitle("选择 EEG 电极")
-        self.setMinimumSize(520, 400)
+        self.setMinimumSize(760, 520)
         screen = QApplication.primaryScreen()
         if screen is None:
-            self.resize(980, 700)
+            self.resize(1180, 820)
         else:
             available = screen.availableGeometry()
             self.resize(
-                min(1300, max(520, int(available.width() * 0.8))),
-                min(900, max(400, int(available.height() * 0.8))),
+                min(1500, max(760, int(available.width() * 0.86))),
+                min(980, max(520, int(available.height() * 0.86))),
             )
 
-        root = QVBoxLayout(self)
+        root = self.root_layout = QVBoxLayout(self)
         self.summary = QLabel()
         root.addWidget(self.summary)
 
         self.map = ElectrodeMap()
+        self.map.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         root.addWidget(self.map, 1)
 
-        shortcuts = QHBoxLayout()
+        shortcuts = self.shortcuts_layout = QHBoxLayout()
         select_visual = QPushButton("选择枕区 SSVEP")
         select_visual.clicked.connect(lambda: self.map.set_selected(SSVEP_CHANNELS))
         select_attention = QPushButton("选择 Fpz 专注度")
@@ -290,14 +428,36 @@ class ChannelSelectionDialog(QDialog):
         select_all.clicked.connect(lambda: self.map.set_selected(CHANNELS_64))
         clear = QPushButton("清空")
         clear.clicked.connect(lambda: self.map.set_selected([]))
+        self.impedance_button = QPushButton("检测阻抗")
+        self.impedance_button.clicked.connect(self._start_impedance_check)
+        self.fullscreen_button = QPushButton("全屏")
+        self.fullscreen_button.clicked.connect(self._toggle_fullscreen)
         shortcuts.addWidget(select_visual)
         shortcuts.addWidget(select_attention)
         shortcuts.addWidget(select_all)
         shortcuts.addWidget(clear)
+        shortcuts.addWidget(self.impedance_button)
+        shortcuts.addWidget(self.fullscreen_button)
         shortcuts.addStretch(1)
         root.addLayout(shortcuts)
 
-        actions = QHBoxLayout()
+        impedance_row = self.impedance_row = QHBoxLayout()
+        self.impedance_status = QLabel("阻抗: 未检测")
+        self.impedance_status.setStyleSheet("color:#475467;")
+        self.impedance_progress = QProgressBar()
+        self.impedance_progress.setRange(0, 100)
+        self.impedance_progress.setValue(0)
+        self.impedance_progress.setFixedWidth(180)
+        self.impedance_progress.setVisible(False)
+        impedance_legend = QLabel("白=∞/未接触  黄=偏高  绿=最佳")
+        impedance_legend.setStyleSheet("color:#667085;")
+        impedance_row.addWidget(self.impedance_status)
+        impedance_row.addWidget(self.impedance_progress)
+        impedance_row.addStretch(1)
+        impedance_row.addWidget(impedance_legend)
+        root.addLayout(impedance_row)
+
+        actions = self.actions_layout = QHBoxLayout()
         actions.addStretch(1)
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
@@ -312,9 +472,165 @@ class ChannelSelectionDialog(QDialog):
             button.toggled.connect(self._update_summary)
         self.map.set_selected(selected_channels)
         self._update_summary()
+        self._dialog_buttons = (
+            select_visual,
+            select_attention,
+            select_all,
+            clear,
+            self.impedance_button,
+            self.fullscreen_button,
+            cancel,
+            self.apply_selection,
+        )
+        self._dialog_labels = (
+            self.summary,
+            self.impedance_status,
+            impedance_legend,
+        )
+        self._apply_dialog_scale()
+        if screen is not None:
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_dialog_scale()
+
+    def _toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
+            self.fullscreen_button.setText("全屏")
+        else:
+            self.showFullScreen()
+            self.fullscreen_button.setText("退出全屏")
+
+    def _apply_dialog_scale(self):
+        if not hasattr(self, "_dialog_buttons") or not hasattr(self, "root_layout"):
+            return
+        scale = max(0.85, min(1.45, self.width() / 1300.0, self.height() / 900.0))
+        if self._dialog_scale is not None and abs(scale - self._dialog_scale) < 0.015:
+            return
+        self._dialog_scale = scale
+
+        font = QFont(self._base_dialog_font)
+        font.setPointSizeF(max(9.0, self._base_dialog_font_size * scale))
+        self.setFont(font)
+
+        summary_font = QFont(font)
+        summary_font.setPointSizeF(max(11.0, 13.0 * scale))
+        summary_font.setBold(True)
+        self.summary.setFont(summary_font)
+
+        small_font = QFont(font)
+        small_font.setPointSizeF(max(9.0, 10.0 * scale))
+        for label in self._dialog_labels[1:]:
+            label.setFont(small_font)
+
+        margin_x = max(12, round(18 * scale))
+        margin_y = max(8, round(14 * scale))
+        self.root_layout.setContentsMargins(margin_x, margin_y, margin_x, margin_y)
+        self.root_layout.setSpacing(max(6, round(10 * scale)))
+        self.shortcuts_layout.setSpacing(max(5, round(8 * scale)))
+        self.impedance_row.setSpacing(max(5, round(8 * scale)))
+        self.actions_layout.setSpacing(max(5, round(8 * scale)))
+
+        padding_y = max(3, round(5 * scale))
+        padding_x = max(6, round(10 * scale))
+        for button in self._dialog_buttons:
+            button.setStyleSheet(f"padding:{padding_y}px {padding_x}px;")
+        self.impedance_progress.setFixedWidth(max(160, round(220 * scale)))
 
     def selected_channels(self):
         return self.map.selected_channels()
+
+    def accept(self):
+        if self._impedance_thread is not None:
+            QMessageBox.information(self, "阻抗检测中", "请等待阻抗检测完成。")
+            return
+        super().accept()
+
+    def reject(self):
+        if self._impedance_thread is not None:
+            QMessageBox.information(self, "阻抗检测中", "请等待阻抗检测完成。")
+            return
+        super().reject()
+
+    def _start_impedance_check(self):
+        if self._impedance_thread is not None:
+            return
+        self.impedance_button.setEnabled(False)
+        self.impedance_progress.setValue(0)
+        self.impedance_progress.setVisible(True)
+        self.impedance_status.setText("阻抗: 正在检测...")
+        self.map.set_impedances({channel: np.nan for channel in CHANNELS_64})
+
+        try:
+            from eego_record import EegoImpedanceReader
+
+            self.impedance_status.setText("阻抗: 正在连接 eego...")
+            reader = EegoImpedanceReader(reference_channels=None)
+        except Exception as exc:
+            self._impedance_failed(str(exc))
+            self.impedance_button.setEnabled(True)
+            self._impedance_worker = None
+            self._impedance_thread = None
+            return
+
+        self._impedance_thread = QThread(self)
+        self._impedance_worker = ImpedanceCheckWorker(reader)
+        self._impedance_worker.moveToThread(self._impedance_thread)
+        self._impedance_thread.started.connect(self._impedance_worker.run)
+        self._impedance_worker.progress_changed.connect(
+            self._update_impedance_progress
+        )
+        self._impedance_worker.finished.connect(self._apply_impedance_result)
+        self._impedance_worker.failed.connect(self._impedance_failed)
+        self._impedance_worker.finished.connect(self._impedance_thread.quit)
+        self._impedance_worker.failed.connect(self._impedance_thread.quit)
+        self._impedance_thread.finished.connect(
+            self._impedance_worker.deleteLater
+        )
+        self._impedance_thread.finished.connect(self._impedance_thread.deleteLater)
+        self._impedance_thread.finished.connect(self._impedance_finished)
+        self._impedance_thread.start()
+
+    def _update_impedance_progress(self, message, progress):
+        self.impedance_status.setText(f"阻抗: {message}")
+        self.impedance_progress.setValue(int(progress))
+
+    def _apply_impedance_result(self, result):
+        try:
+            reference_names = list(result.get("reference_channel_names", []))
+            values = np.asarray(result.get("values", []), dtype=np.float64)
+            indices = resolve_channel_indices(reference_names, CHANNELS_64)
+            impedances = {
+                channel: values[index]
+                for channel, index in zip(CHANNELS_64, indices)
+                if index < values.size
+            }
+            if len(impedances) != len(CHANNELS_64):
+                raise RuntimeError("阻抗数据列数不足，无法覆盖 64 个电极。")
+            self.map.set_impedances(impedances)
+            valid = [
+                value
+                for value in impedances.values()
+                if np.isfinite(value) and value < IMPEDANCE_OPEN_OHM
+            ]
+            good_count = sum(value <= IMPEDANCE_GOOD_OHM for value in valid)
+            self.impedance_status.setText(
+                f"阻抗: 已检测 {len(valid)}/64，良好 {good_count}/64"
+            )
+            self.impedance_progress.setValue(100)
+        except Exception as exc:
+            self._impedance_failed(str(exc))
+
+    def _impedance_failed(self, message):
+        self.impedance_status.setText("阻抗: 检测失败")
+        QMessageBox.warning(self, "阻抗检测失败", message)
+
+    def _impedance_finished(self):
+        self.impedance_button.setEnabled(True)
+        self._impedance_worker = None
+        self._impedance_thread = None
 
     def _update_summary(self):
         selected = self.map.selected_channels()
@@ -522,7 +838,7 @@ class SelectionPage(QWidget):
         selected = set(channels)
         self.on_start(
             channels=channels,
-            mask_names=[name if name in selected else None for name in CHANNELS_64],
+            mask_names=build_reference_mask_names(selected),
             sampling_rate=self.srate.value(),
             reference_range=float(self.range_box.currentData()),
             simulate=bool(self.source_mode.currentData()),
@@ -537,7 +853,9 @@ class EegoSource:
         self.sampling_rate = sampling_rate
         self.driver = EegoDriver(
             sampling_rate=sampling_rate,
-            reference_channels=mask_names,
+            # Read all physical Ref inputs so placeholder ref_N indices remain
+            # available for validated CA-208 positional mapping before slicing.
+            reference_channels=None,
             reference_range=reference_range,
             bipolar_channels=[],
             buffer_size=max(sampling_rate * 10, 4096),
@@ -560,6 +878,68 @@ class EegoSource:
 
     def close(self):
         self.driver.close()
+
+
+class ImpedanceCheckWorker(QObject):
+    progress_changed = pyqtSignal(str, int)
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, reader, duration_seconds=2.0, poll_interval=0.05):
+        super().__init__()
+        self.reader = reader
+        self.duration_seconds = float(duration_seconds)
+        self.poll_interval = float(poll_interval)
+
+    @pyqtSlot()
+    def run(self):
+        reader = self.reader
+        self.reader = None
+        try:
+            self.progress_changed.emit("正在读取阻抗...", 0)
+            reference_names = list(reader.reference_channel_names)
+            chunks = []
+            started = time.perf_counter()
+            while time.perf_counter() - started < self.duration_seconds:
+                data = reader.get_data()
+                if data is not None and data.size:
+                    chunks.append(data)
+                elapsed = time.perf_counter() - started
+                progress = min(100, int(100 * elapsed / self.duration_seconds))
+                self.progress_changed.emit("正在读取阻抗...", progress)
+                time.sleep(self.poll_interval)
+
+            if not chunks:
+                raise RuntimeError(
+                    "未读取到阻抗数据，请确认放大器已连接且没有正在运行 EEG 采集。"
+                )
+
+            data = np.vstack(chunks)
+            values = self._geometric_mean(data)
+            self.finished.emit(
+                {
+                    "reference_channel_names": reference_names,
+                    "values": values,
+                }
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            if reader is not None:
+                reader.close()
+
+    @staticmethod
+    def _geometric_mean(data):
+        data = np.asarray(data, dtype=np.float64)
+        result = np.full(data.shape[1], np.nan, dtype=np.float64)
+        for column in range(data.shape[1]):
+            values = data[:, column]
+            values = values[np.isfinite(values) & (values >= 0.0)]
+            if values.size:
+                result[column] = float(
+                    np.exp(np.mean(np.log(values + 1e-3))) - 1e-3
+                )
+        return result
 
 
 class SimulatedSource:
@@ -2311,6 +2691,9 @@ class ViewerPage(QWidget):
 
         self.amplitude_box = QComboBox()
         for amplitude in (
+            5,
+            10,
+            15,
             25,
             50,
             100,
@@ -2356,6 +2739,14 @@ class ViewerPage(QWidget):
         self.pause_button.setToolTip("仅暂停波形显示，数据采集和算法分析继续运行")
         self.pause_button.toggled.connect(self._pause_toggled)
 
+        self.impedance_button = QPushButton("检测阻抗")
+        self.impedance_button.setToolTip(
+            "临时停止当前采集，打开 64 通道阻抗检测图，关闭后恢复采集"
+        )
+        self.impedance_button.clicked.connect(
+            self._open_impedance_dialog_from_viewer
+        )
+
         self.recording_label = QLabel("")
         self.recording_label.setStyleSheet("color:#667085;")
         self.record_button = QPushButton("记录")
@@ -2390,6 +2781,7 @@ class ViewerPage(QWidget):
         display_controls.addWidget(self.amplitude_increase_button)
         display_controls.addWidget(self.filter_display_button)
         display_controls.addWidget(self.pause_button)
+        display_controls.addWidget(self.impedance_button)
         display_controls.addStretch(1)
         root.addLayout(display_controls)
 
@@ -2428,6 +2820,7 @@ class ViewerPage(QWidget):
         self._responsive_buttons = (
             self.filter_display_button,
             self.pause_button,
+            self.impedance_button,
             self.record_button,
             self.paradigm_button,
             self.mi_paradigm_button,
@@ -2660,6 +3053,63 @@ class ViewerPage(QWidget):
     def stop_and_back(self):
         self.stop()
         self.go_back()
+
+    def _open_impedance_dialog_from_viewer(self):
+        if self.recorder is not None or self.pending_export is not None:
+            QMessageBox.warning(
+                self,
+                "无法检测阻抗",
+                "请先停止记录并完成导出，再检测阻抗。",
+            )
+            return
+        if self.paradigm_window is not None or self.mi_paradigm_window is not None:
+            QMessageBox.warning(
+                self,
+                "无法检测阻抗",
+                "请先关闭当前范式，再检测阻抗。",
+            )
+            return
+        channels = list(self.canvas.channels)
+        if not channels:
+            QMessageBox.warning(self, "无法检测阻抗", "当前没有 EEG 通道。")
+            return
+
+        mask_names = (
+            list(self.current_mask_names)
+            if self.current_mask_names is not None
+            else build_reference_mask_names(channels)
+        )
+        sampling_rate = int(self.canvas.sampling_rate)
+        reference_range = float(self.current_reference_range)
+        simulate = bool(self.current_simulate)
+        was_running = self.acquisition_thread is not None
+
+        self.impedance_button.setEnabled(False)
+        try:
+            if was_running:
+                self.status.setText("正在暂停采集以检测阻抗...")
+                self.stop(prompt_for_export=False)
+
+            dialog = ChannelSelectionDialog(channels, self)
+            QTimer.singleShot(0, dialog._start_impedance_check)
+            dialog.exec_()
+        finally:
+            if was_running:
+                self.status.setText("正在恢复 EEG 采集...")
+                restarted = self.start(
+                    channels=channels,
+                    mask_names=mask_names,
+                    sampling_rate=sampling_rate,
+                    reference_range=reference_range,
+                    simulate=simulate,
+                )
+                if not restarted:
+                    QMessageBox.critical(
+                        self,
+                        "采集恢复失败",
+                        "阻抗检测完成后无法恢复原来的 EEG 数据源，请返回后重新开始。",
+                    )
+            self.impedance_button.setEnabled(True)
 
     def _tick(self):
         if self.recorder is not None and self.recorder.error:
