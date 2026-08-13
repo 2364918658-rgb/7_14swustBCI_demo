@@ -73,9 +73,10 @@ class OnlineSSVEPAnalyzer:
         self.target_samples = max(8, int(self.window_seconds * self.target_srate))
         self.n_harmonics = int(n_harmonics)
         backend = str(backend).lower()
-        if backend not in ("scca", "fbscca"):
+        if backend not in ("scca", "fbscca", "harmonic_power"):
             raise ValueError(
-                f"Unsupported backend: {backend!r}. Expected 'scca' or 'fbscca'."
+                f"Unsupported backend: {backend!r}. "
+                f"Expected one of: scca, fbscca, harmonic_power."
             )
         self.requested_backend = backend
         self.allow_fallback = bool(allow_fallback)
@@ -115,6 +116,10 @@ class OnlineSSVEPAnalyzer:
         self.samples_since_prediction = 0
 
     def _build_estimator(self):
+        if self.requested_backend == "harmonic_power":
+            self.backend = "numpy_harmonic_power"
+            return None
+
         try:
             from metabci.brainda.algorithms.decomposition.cca import FBSCCA, SCCA
             from metabci.brainda.algorithms.decomposition.base import (
@@ -261,3 +266,52 @@ class OnlineSSVEPAnalyzer:
             features=features,
             valid=True,
         )
+
+
+class MultiAlgorithmSSVEPAnalyzer:
+    """并行运行多个 SSVEP 识别后端，用于在线算法对比。
+
+    每个后端拥有独立的缓冲区和 OnlineSSVEPAnalyzer 实例；update() 把同一段
+    EEG 数据同时喂给所有启用的后端，返回 ``{backend: SSVEPResult}``。
+    """
+
+    DEFAULT_BACKENDS = ("scca", "fbscca", "harmonic_power")
+
+    def __init__(
+        self,
+        sampling_rate: int,
+        frequencies=None,
+        window_seconds: float = 1.0,
+        update_seconds: float = 0.2,
+        target_srate: int = 256,
+        n_harmonics: int = 5,
+        backends=None,
+    ):
+        if backends is None:
+            backends = list(self.DEFAULT_BACKENDS)
+        self.backends = list(backends)
+        self.analyzers = {}
+        self.window_seconds = float(window_seconds)
+        for backend in self.backends:
+            self.analyzers[backend] = OnlineSSVEPAnalyzer(
+                sampling_rate=sampling_rate,
+                frequencies=frequencies,
+                window_seconds=window_seconds,
+                update_seconds=update_seconds,
+                target_srate=target_srate,
+                n_harmonics=n_harmonics,
+                backend=backend,
+                allow_fallback=False,
+            )
+
+    def update(self, data_uv):
+        results = {}
+        for backend, analyzer in self.analyzers.items():
+            result = analyzer.update(data_uv)
+            if result is not None:
+                results[backend] = result
+        return results
+
+    def reset(self):
+        for analyzer in self.analyzers.values():
+            analyzer.reset()

@@ -37,6 +37,22 @@ N_TARGETS = 8
 DEADLINE_SECONDS = 120.0
 
 
+class HeadlessPhysicalScreen:
+    """闭环离屏测试使用的确定性物理 DPI；不代表真实显示器。"""
+
+    def physicalDotsPerInchX(self):
+        return 100.0
+
+    def physicalDotsPerInchY(self):
+        return 100.0
+
+    def devicePixelRatio(self):
+        return 1.0
+
+    def name(self):
+        return "headless-test-screen"
+
+
 def test_closed_loop_simulated_source_accuracy():
     app = QApplication.instance() or QApplication([])
 
@@ -54,6 +70,8 @@ def test_closed_loop_simulated_source_accuracy():
         on_trial_result=trial_records.append,
     )
     window.show()
+    app.processEvents()
+    window.apply_physical_target_layout(HeadlessPhysicalScreen())
     window.start()
     assert window.started, "闭环启动失败（分析器或数据源创建失败）"
 

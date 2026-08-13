@@ -26,24 +26,46 @@ MODULE_DIR = Path(__file__).resolve().parents[1]
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
-from PyQt5.QtWidgets import QApplication  # noqa: E402
+from PyQt5.QtWidgets import QApplication, QFrame  # noqa: E402
 
-from PyQt5.QtCore import Qt as QtCore  # noqa: E402
+from PyQt5.QtCore import QRect, Qt as QtCore  # noqa: E402
 
 from ssvep_ch4_paradigm import (  # noqa: E402
     CH4_FREQUENCIES,
     Ch4FlickerTarget,
     Ch4ParadigmWindow,
+    Ch4TargetCell,
     COMPARISON_HISTORY_COLUMNS,
     SimulatedSource,
-    TARGET_GRID_MARGIN,
-    TARGET_GRID_SPACING,
+    TARGET_BLOCK_SIZE_CM,
+    TARGET_GRID_SPACING_CM,
     TARGET_SYMBOLS,
+    physical_length_to_logical_pixels,
+    target_layout_pixels,
     measure_refresh_rate,
 )
 from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
 
 REFRESH_RATE = 60.0
+
+
+class RoomyTestScreen:
+    """给离屏状态机测试提供可容纳固定物理布局的显示边界。"""
+
+    def name(self):
+        return "roomy-test-screen"
+
+    def physicalDotsPerInchX(self):
+        return 100.0
+
+    def physicalDotsPerInchY(self):
+        return 100.0
+
+    def devicePixelRatio(self):
+        return 1.0
+
+    def availableGeometry(self):
+        return QRect(0, 0, 2000, 1200)
 
 
 @pytest.fixture(scope="module")
@@ -58,7 +80,9 @@ def _make_window(qapp, **kwargs):
     """构造测试窗口：显式覆盖刷新率，避免依赖具体屏幕环境。"""
     kwargs.setdefault("refresh_rate", REFRESH_RATE)
     kwargs.setdefault("simulate", True)
-    return Ch4ParadigmWindow(**kwargs)
+    window = Ch4ParadigmWindow(**kwargs)
+    window._on_screen_changed(RoomyTestScreen())
+    return window
 
 
 def _start_paused(window):
@@ -118,15 +142,62 @@ def test_comparison_panel_keeps_configured_history_count(qapp):
     assert window.target_history_labels[-2].text() == "F"
 
 
-def test_target_symbol_colours_stay_fixed_when_background_flickers(qapp):
-    target = Ch4FlickerTarget("A", 8.0)
-    expected = (target.symbol_color.name(), target.symbol_outline_color.name())
+def test_physical_length_conversion_uses_screen_density_and_device_ratio():
+    # 2.54 cm = 1 inch; 96 physical px/in at DPR 1 must occupy 96 Qt units.
+    assert physical_length_to_logical_pixels(2.54, 96.0, 1.0) == 96
+    # 5.08 cm = 2 inches; 192 physical px/in at DPR 2 also occupies 192 units.
+    assert physical_length_to_logical_pixels(5.08, 192.0, 2.0) == 192
 
-    target.set_active(True)
-    target.set_brightness(0.0)
-    assert (target.symbol_color.name(), target.symbol_outline_color.name()) == expected
-    target.set_brightness(1.0)
-    assert (target.symbol_color.name(), target.symbol_outline_color.name()) == expected
+
+def test_target_cell_separates_plain_symbol_from_flicker_block(qapp):
+    cell = Ch4TargetCell("A", 8.0)
+
+    assert cell.symbol_label.text() == "A"
+    assert cell.symbol_label.frameShape() == QFrame.Shape.NoFrame
+    assert cell.layout().indexOf(cell.symbol_label) == 0
+    assert cell.layout().indexOf(cell.flicker_target) == 1
+    assert isinstance(cell.flicker_target, Ch4FlickerTarget)
+    assert not hasattr(cell.flicker_target, "symbol")
+
+
+def test_target_layout_converts_five_centimetres_and_larger_spacing():
+    class FakeScreen:
+        def physicalDotsPerInchX(self):
+            return 100.0
+
+        def physicalDotsPerInchY(self):
+            return 100.0
+
+        def devicePixelRatio(self):
+            return 1.0
+
+    layout = target_layout_pixels(FakeScreen())
+
+    assert TARGET_BLOCK_SIZE_CM == pytest.approx(5.0)
+    assert TARGET_GRID_SPACING_CM == pytest.approx(2.5)
+    assert layout.block_width == 197
+    assert layout.block_height == 197
+    assert layout.horizontal_spacing == 98
+    assert layout.vertical_spacing == 98
+
+
+def test_target_layout_uses_qscreen_units_at_device_ratio_two():
+    class FakeHighDpiScreen:
+        def physicalDotsPerInchX(self):
+            return 96.0
+
+        def physicalDotsPerInchY(self):
+            return 96.0
+
+        def devicePixelRatio(self):
+            return 2.0
+
+    layout = target_layout_pixels(FakeHighDpiScreen())
+
+    # QScreen physical DPI 与 QWidget geometry 均为设备无关单位；DPR 不应
+    # 让 5 cm 在高 DPI 屏上缩成一半。
+    assert layout.block_width == 189
+    assert layout.block_height == 189
 
 
 # ---------------- 2. 帧序号推进与亮度来源 ----------------
@@ -153,6 +224,32 @@ def test_frame_index_and_brightness_follow_generator(qapp):
                 )
             )
             assert target.brightness == pytest.approx(expected, abs=1e-12)
+    window.stop()
+
+
+def test_cue_marks_only_current_block_and_keeps_symbols_fixed(qapp):
+    window = _make_window(qapp, cue_seconds=0.5, trial_order="sequential")
+    original_symbols = [cell.symbol_label.text() for cell in window.target_cells]
+    _start_paused(window)
+
+    assert window.current_target == 1
+    assert [target.is_cued for target in window.targets] == [
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+    ]
+    assert [cell.symbol_label.text() for cell in window.target_cells] == original_symbols
+
+    for _ in range(window.cue_frames):
+        window._on_frame()
+    assert window.phase == "stimulus"
+    assert not any(target.is_cued for target in window.targets)
+    assert [cell.symbol_label.text() for cell in window.target_cells] == original_symbols
     window.stop()
 
 
@@ -365,15 +462,187 @@ def test_fullscreen_button_toggles_and_keeps_top_bar_visible(qapp):
 
 
 def test_target_grid_has_breathing_room(qapp):
-    """刺激目标之间及网格四周保留间距，避免全屏时无缝铺满。"""
-    window = _make_window(qapp)
+    """2x4 网格居中，并按当前屏幕换算固定物理尺寸与间距。"""
+    class FakeScreen:
+        def physicalDotsPerInchX(self):
+            return 100.0
 
-    margins = window.target_grid.contentsMargins()
-    assert window.target_grid.spacing() == TARGET_GRID_SPACING
-    assert margins.left() == TARGET_GRID_MARGIN
-    assert margins.top() == TARGET_GRID_MARGIN
-    assert margins.right() == TARGET_GRID_MARGIN
-    assert margins.bottom() > 0
+        def physicalDotsPerInchY(self):
+            return 100.0
+
+        def devicePixelRatio(self):
+            return 1.0
+
+        def name(self):
+            return "test-screen"
+
+    window = _make_window(qapp)
+    window.apply_physical_target_layout(FakeScreen())
+
+    assert window.target_grid.alignment() & QtCore.AlignmentFlag.AlignCenter
+    assert window.target_grid.horizontalSpacing() == 98
+    assert window.target_grid.verticalSpacing() == 98
+    assert len(window.target_cells) == 8
+    assert all(target.width() == 197 for target in window.targets)
+    assert all(target.height() == 197 for target in window.targets)
+    assert all(
+        cell.flicker_target is target
+        for cell, target in zip(window.target_cells, window.targets)
+    )
+    assert [
+        window.target_grid.getItemPosition(window.target_grid.indexOf(cell))[:2]
+        for cell in window.target_cells
+    ] == [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (1, 3),
+    ]
+
+
+def test_show_connects_target_layout_to_window_screen(qapp):
+    window = _make_window(qapp)
+    window.show()
+    qapp.processEvents()
+
+    assert window.windowHandle() is not None
+    assert window._screen_layout_handle is window.windowHandle()
+    window.close()
+
+
+def test_screen_change_reconfigures_refresh_rate_and_stops_running_trial(qapp):
+    class FakeScreen:
+        def __init__(self, name, refresh_rate):
+            self._name = name
+            self._refresh_rate = refresh_rate
+
+        def name(self):
+            return self._name
+
+        def refreshRate(self):
+            return self._refresh_rate
+
+        def physicalDotsPerInchX(self):
+            return 100.0
+
+        def physicalDotsPerInchY(self):
+            return 100.0
+
+        def devicePixelRatio(self):
+            return 1.0
+
+    window = Ch4ParadigmWindow(simulate=True, refresh_rate=None, offline=True)
+    first_screen = FakeScreen("first", 120.0)
+    window._on_screen_changed(first_screen)
+
+    assert window.refresh_rate == pytest.approx(120.0)
+    assert window.stimulus_frames == 600
+    assert window._frame_interval_ms == 8
+
+    window.start()
+    assert window.started is True
+    window._on_screen_changed(FakeScreen("second", 60.0))
+
+    assert window.started is False
+    assert window.refresh_rate == pytest.approx(60.0)
+    assert window.stimulus_frames == 300
+    assert window._frame_interval_ms == 17
+    assert "重新开始" in window.phase_label.text()
+
+
+def test_invalid_screen_density_disables_start_instead_of_using_old_size(qapp):
+    class InvalidScreen:
+        def name(self):
+            return "invalid-edid"
+
+        def refreshRate(self):
+            return 60.0
+
+        def physicalDotsPerInchX(self):
+            return 0.0
+
+        def physicalDotsPerInchY(self):
+            return 0.0
+
+        def devicePixelRatio(self):
+            return 1.0
+
+    window = _make_window(qapp, offline=True)
+    window._on_screen_changed(InvalidScreen())
+
+    assert window.physical_layout_valid is False
+    assert window.start_button.isEnabled() is False
+    assert "不能" in window.phase_label.text()
+
+    window.start()
+    assert window.started is False
+
+
+def test_same_screen_density_change_reapplies_layout_and_stops_trial(qapp):
+    class MutableScreen:
+        def __init__(self):
+            self.dpi = 100.0
+
+        def name(self):
+            return "mutable-screen"
+
+        def refreshRate(self):
+            return 60.0
+
+        def physicalDotsPerInchX(self):
+            return self.dpi
+
+        def physicalDotsPerInchY(self):
+            return self.dpi
+
+        def devicePixelRatio(self):
+            return 1.0
+
+    screen = MutableScreen()
+    window = _make_window(qapp, offline=True)
+    window._on_screen_changed(screen)
+    assert window.targets[0].width() == 197
+
+    window.start()
+    screen.dpi = 120.0
+    window._on_screen_metrics_changed()
+
+    assert window.started is False
+    assert window.targets[0].width() == 236
+    assert "重新开始" in window.phase_label.text()
+
+
+def test_screen_change_fits_window_inside_available_geometry(qapp):
+    class FakeScreen:
+        def name(self):
+            return "secondary"
+
+        def physicalDotsPerInchX(self):
+            return 94.0
+
+        def physicalDotsPerInchY(self):
+            return 95.0
+
+        def devicePixelRatio(self):
+            return 1.0
+
+        def availableGeometry(self):
+            return QRect(2560, 0, 1920, 1032)
+
+    window = _make_window(qapp)
+    window.resize(2200, 1200)
+    window.move(0, 0)
+    window._on_screen_changed(FakeScreen())
+
+    available = FakeScreen().availableGeometry()
+    assert window.width() <= available.width()
+    assert window.height() <= available.height()
+    assert window.x() >= available.left()
+    assert window.y() >= available.top()
 
 
 def test_fullscreen_esc_key_exits(qapp):

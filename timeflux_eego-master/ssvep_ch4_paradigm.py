@@ -24,7 +24,9 @@
    的 EegoDriver，接口保持可接）。
 """
 import argparse
+from dataclasses import dataclass
 import logging
+import math
 import os
 import random
 import sys
@@ -71,27 +73,29 @@ if str(MODULE_DIR) not in sys.path:
 from ssvep_online_analyzer import OnlineSSVEPAnalyzer  # noqa: E402
 from eego_source import EegoSource  # noqa: E402
 from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
+from paradigm_labels import (  # noqa: E402
+    PARADIGM_LABEL_NONE,
+    SSVEP_LABEL_BASE,
+)
+from ssvep_config import CH4_FREQUENCIES, PARADIGM_SYMBOLS  # noqa: E402
 
 
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
 
 # 8 目标刺激频率：8~15 Hz，1 Hz 间隔，相位统一 0
-CH4_FREQUENCIES = np.arange(8.0, 16.0, 1.0, dtype=np.float64)
+# CH4_FREQUENCIES / PARADIGM_SYMBOLS 来自 ssvep_config
 TARGET_PHASE = 0.0
+# PARADIGM_LABEL_NONE / SSVEP_LABEL_BASE 来自 paradigm_labels
 TARGET_SYMBOLS = list("ABCDEFGH")
-PARADIGM_LABEL_NONE = 0
-SSVEP_LABEL_BASE = 200
 
 STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
 IDLE_GRAY = 70
 
-# 刺激区留白：保留适度外圈空白，并加大各刺激窗口之间的间隙。
-TARGET_GRID_MARGIN = 30
-TARGET_GRID_SPACING = 80
-TARGET_FONT_SCALE = 0.28
+# 刺激块使用物理尺寸；网格间距是用户确认的可调工程默认值，不是论文最优值。
+TARGET_BLOCK_SIZE_CM = 5.0
+TARGET_GRID_SPACING_CM = 2.5
 TARGET_SYMBOL_COLOR = "#f8fafc"
-TARGET_SYMBOL_OUTLINE_COLOR = "#111827"
 UI_FONT_FAMILY = "Microsoft YaHei"
 COMPARISON_HISTORY_COLUMNS = 11
 COMPARISON_LABEL_FONT_SIZE = 13
@@ -104,6 +108,79 @@ REFRESH_RATE_MAX = 240.0
 # 默认识别更新间隔（秒）：刺激段内分析器每 0.1 s 用窗尾数据判定一次，
 # trial 结束取最后一次判定（即窗尾判定，非滑动投票）
 ANALYZER_UPDATE_SECONDS = 0.1
+SCREEN_METRIC_SIGNALS = (
+    "physicalDotsPerInchChanged",
+    "physicalSizeChanged",
+    "refreshRateChanged",
+)
+
+
+@dataclass(frozen=True)
+class TargetLayoutPixels:
+    """当前屏幕上的刺激块与间距尺寸（Qt 设备无关像素）。"""
+
+    block_width: int
+    block_height: int
+    horizontal_spacing: int
+    vertical_spacing: int
+
+
+def physical_length_to_logical_pixels(
+    length_cm, native_pixels_per_inch, device_pixel_ratio
+):
+    """把物理长度换算为 Qt 设备无关像素。
+
+    ``native_pixels_per_inch`` 是显示设备的原生像素密度；Qt 控件几何使用
+    设备无关像素，因此还需除以 ``device_pixel_ratio``。调用方从 QScreen
+    取值时会先把 Qt 报告的设备无关 physical DPI 还原为原生像素密度，避免
+    在高 DPI 屏上重复缩放。
+    """
+    length_cm = float(length_cm)
+    native_pixels_per_inch = float(native_pixels_per_inch)
+    device_pixel_ratio = float(device_pixel_ratio)
+    values = (length_cm, native_pixels_per_inch, device_pixel_ratio)
+    if not all(math.isfinite(value) and value > 0.0 for value in values):
+        raise ValueError("物理长度、屏幕物理 DPI 和设备像素比必须是有限正数")
+    logical_pixels = (
+        length_cm / 2.54 * native_pixels_per_inch / device_pixel_ratio
+    )
+    return max(1, int(round(logical_pixels)))
+
+
+def target_layout_pixels(screen):
+    """按 ``screen`` 的物理 DPI 计算 5 cm 刺激块和可调网格间距。"""
+    if screen is None:
+        raise RuntimeError("无法获取屏幕对象，不能保证刺激块为 5 cm × 5 cm")
+
+    device_pixel_ratio = float(screen.devicePixelRatio())
+    logical_dpi_x = float(screen.physicalDotsPerInchX())
+    logical_dpi_y = float(screen.physicalDotsPerInchY())
+    values = (device_pixel_ratio, logical_dpi_x, logical_dpi_y)
+    if not all(math.isfinite(value) and value > 0.0 for value in values):
+        screen_name = screen.name() if hasattr(screen, "name") else "未知屏幕"
+        raise RuntimeError(
+            f"屏幕 {screen_name} 未提供有效物理 DPI，"
+            "不能把刺激块可靠换算为 5 cm；请检查显示器 EDID/缩放设置。"
+        )
+
+    # Qt 文档规定 QScreen.physicalDotsPerInchX/Y 以设备无关点表示；先乘
+    # DPR 得到原生物理像素密度，再交给通用换算函数除回 Qt 几何单位。
+    device_dpi_x = logical_dpi_x * device_pixel_ratio
+    device_dpi_y = logical_dpi_y * device_pixel_ratio
+    return TargetLayoutPixels(
+        block_width=physical_length_to_logical_pixels(
+            TARGET_BLOCK_SIZE_CM, device_dpi_x, device_pixel_ratio
+        ),
+        block_height=physical_length_to_logical_pixels(
+            TARGET_BLOCK_SIZE_CM, device_dpi_y, device_pixel_ratio
+        ),
+        horizontal_spacing=physical_length_to_logical_pixels(
+            TARGET_GRID_SPACING_CM, device_dpi_x, device_pixel_ratio
+        ),
+        vertical_spacing=physical_length_to_logical_pixels(
+            TARGET_GRID_SPACING_CM, device_dpi_y, device_pixel_ratio
+        ),
+    )
 
 
 def measure_refresh_rate(override=None, screen=None):
@@ -197,19 +274,15 @@ class SimulatedSource:
 
 
 class Ch4FlickerTarget(QWidget):
-    """单个闪烁目标块：亮度完全由外部按帧序号设置，自身不做任何计时。"""
+    """单个刺激块：只绘制逐帧亮度，自身不持有目标符号或计时器。"""
 
-    def __init__(self, symbol, frequency):
+    def __init__(self, frequency):
         super().__init__()
-        self.symbol = symbol
         self.frequency = float(frequency)
         self.is_cued = False
         self.is_active = False
         # None 表示非刺激段（显示 IDLE_GRAY）；[0,1] 表示采样正弦亮度
         self.brightness = None
-        # 字母颜色固定，不随背景亮度改变；深色描边让浅色背景下仍可读。
-        self.symbol_color = QColor(TARGET_SYMBOL_COLOR)
-        self.symbol_outline_color = QColor(TARGET_SYMBOL_OUTLINE_COLOR)
         self.setMinimumSize(96, 76)
 
     def set_cued(self, is_cued):
@@ -247,14 +320,29 @@ class Ch4FlickerTarget(QWidget):
             painter.setPen(QPen(QColor("#fff36a"), border_width))
             painter.drawRect(self.rect().adjusted(inset, inset, -inset, -inset))
 
-        font_size = max(26, int(min(self.width(), self.height()) * TARGET_FONT_SCALE))
-        painter.setFont(QFont(UI_FONT_FAMILY, font_size, QFont.Weight.Bold))
-        text_rect = self.rect().adjusted(8, 8, -8, -8)
-        # 先画固定深色描边，再画固定浅色字母：仅背景参与闪烁。
-        painter.setPen(QPen(self.symbol_outline_color, max(2, font_size // 12)))
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.symbol)
-        painter.setPen(self.symbol_color)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.symbol)
+
+class Ch4TargetCell(QWidget):
+    """上下分离目标：固定无框符号在上，闪烁刺激块在下。"""
+
+    def __init__(self, symbol, frequency):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        self.symbol_label = QLabel(str(symbol))
+        self.symbol_label.setFrameShape(QFrame.Shape.NoFrame)
+        self.symbol_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.symbol_label.setStyleSheet(
+            f"border:none; background:transparent; color:{TARGET_SYMBOL_COLOR};"
+        )
+        self.symbol_label.setFont(
+            QFont(UI_FONT_FAMILY, 26, QFont.Weight.Bold)
+        )
+
+        self.flicker_target = Ch4FlickerTarget(frequency)
+        layout.addWidget(self.symbol_label)
+        layout.addWidget(self.flicker_target)
 
 
 class Ch4ParadigmWindow(QWidget):
@@ -295,6 +383,8 @@ class Ch4ParadigmWindow(QWidget):
         external_simulated=False,
         offline=False,
         command_consumer=None,
+        recording_controller=None,
+        backends=None,
     ):
         super().__init__()
         self.setWindowTitle("SSVEP 第4章 采样正弦编码范式")
@@ -310,6 +400,12 @@ class Ch4ParadigmWindow(QWidget):
         self.offline = bool(offline)
         # 指令消费者：每个 trial 识别结果映射为外部指令（如 Tello 无人机），默认空操作
         self.command_consumer = command_consumer
+        # 录制控制器：宿主模式下由 ViewerPage 提供，共享同一份 EEGRecorder
+        self.recording_controller = recording_controller
+        # 显式覆盖值只用于无头测试/特殊环境；未覆盖时随窗口所在屏幕更新。
+        self._refresh_rate_override = (
+            None if refresh_rate is None else float(refresh_rate)
+        )
         # 启动即实测刷新率；异常时 measure_refresh_rate 直接抛 RuntimeError
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
         if self.offline:
@@ -334,17 +430,11 @@ class Ch4ParadigmWindow(QWidget):
         self.backend = backend
         self.max_trials = max_trials
         self.on_trial_result = on_trial_result
+        self.backends = backends if backends is not None else ["scca", "fbscca", "harmonic_power"]
 
         self.frequencies = CH4_FREQUENCIES.astype(np.float64)
 
-        # 各阶段帧数：时长 × 实测刷新率
-        self.cue_frames = max(1, int(round(self.cue_seconds * self.refresh_rate)))
-        self.stimulus_frames = max(
-            1, int(round(self.stimulus_seconds * self.refresh_rate))
-        )
-        self.feedback_frames = max(
-            1, int(round(self.feedback_seconds * self.refresh_rate))
-        )
+        self._recompute_frame_timing()
 
         self.source = None
         self.analyzer = None
@@ -363,18 +453,38 @@ class Ch4ParadigmWindow(QWidget):
         self._current_display_state = "result"
 
         self.targets = []
+        self.target_cells = []
+        self.physical_layout_valid = False
+        self._screen_layout_handle = None
+        self._layout_screen = None
+        self._metrics_screen = None
+        self._latest_predictions = {}
+        self._correct_counts = {backend: 0 for backend in self.backends}
+        self._trial_counts = {backend: 0 for backend in self.backends}
         self._build_ui()
 
         # 渲染定时器：间隔按实测刷新率 R 设置
         self.frame_timer = QTimer(self)
         self.frame_timer.timeout.connect(self._on_frame)
-        self._frame_interval_ms = max(1, int(round(1000.0 / self.refresh_rate)))
 
         # 数据定时器：读数 -> 喂给分析器
         self.data_timer = QTimer(self)
         self.data_timer.timeout.connect(self._poll_data)
 
     # ---------------- UI ----------------
+
+    def _recompute_frame_timing(self):
+        """按当前刷新率重算各阶段帧数和渲染定时器间隔。"""
+        self.cue_frames = max(1, int(round(self.cue_seconds * self.refresh_rate)))
+        self.stimulus_frames = max(
+            1, int(round(self.stimulus_seconds * self.refresh_rate))
+        )
+        self.feedback_frames = max(
+            1, int(round(self.feedback_seconds * self.refresh_rate))
+        )
+        self._frame_interval_ms = max(
+            1, int(round(1000.0 / self.refresh_rate))
+        )
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -427,6 +537,10 @@ class Ch4ParadigmWindow(QWidget):
         self.result_label.setFont(QFont(UI_FONT_FAMILY, 13))
         self.accuracy_label = QLabel("正确率：--")
         self.accuracy_label.setFont(QFont(UI_FONT_FAMILY, 12))
+        self._algorithm_display = QLabel("算法对比：--")
+        self._algorithm_display.setFont(QFont(UI_FONT_FAMILY, 10))
+        self._algorithm_display.setStyleSheet("color:#a1a1aa;")
+        self._algorithm_display.setWordWrap(True)
 
         self.srate_box = QSpinBox()
         self.srate_box.setRange(128, 5000)
@@ -458,6 +572,10 @@ class Ch4ParadigmWindow(QWidget):
         self.fullscreen_button = QPushButton("全屏")
         self.fullscreen_button.setToolTip("切换全屏；全屏状态下按 Esc 或再次点击退出")
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
+        self.record_button = QPushButton("记录")
+        self.record_button.setToolTip("开始/停止 EEG 记录")
+        self.record_button.clicked.connect(self._toggle_recording)
+        self._update_record_button(False)
 
         for label in (
             self.phase_label,
@@ -467,10 +585,11 @@ class Ch4ParadigmWindow(QWidget):
             label.setWordWrap(True)
             label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
-        top.addWidget(self.comparison_panel, 0, 0, 2, 1)
+        top.addWidget(self.comparison_panel, 0, 0, 3, 1)
         top.addWidget(self.phase_label, 0, 1)
         top.addWidget(self.result_label, 0, 2)
         top.addWidget(self.accuracy_label, 1, 2)
+        top.addWidget(self._algorithm_display, 2, 1, 1, 2)
         top.addWidget(QLabel("采样率"), 0, 3)
         top.addWidget(self.srate_box, 0, 4)
         top.addWidget(QLabel("量程"), 1, 3)
@@ -487,6 +606,7 @@ class Ch4ParadigmWindow(QWidget):
         top.addWidget(self.start_button, 0, 6)
         top.addWidget(self.stop_button, 0, 7)
         top.addWidget(self.fullscreen_button, 1, 6, 1, 2)
+        top.addWidget(self.record_button, 0, 8, 2, 1)
         top.setColumnMinimumWidth(0, 280)
         top.setColumnStretch(0, 3)
         top.setColumnStretch(1, 2)
@@ -499,12 +619,14 @@ class Ch4ParadigmWindow(QWidget):
             self.phase_label,
             self.result_label,
             self.accuracy_label,
+            self._algorithm_display,
             self.srate_box,
             self.range_box,
             self.simulate_box,
             self.start_button,
             self.stop_button,
             self.fullscreen_button,
+            self.record_button,
         ]
         if self.external_source is not None and self.external_simulated:
             self._top_bar_widgets.append(sim_hint)
@@ -515,26 +637,156 @@ class Ch4ParadigmWindow(QWidget):
         root.addWidget(line)
 
         grid = QGridLayout()
-        grid.setContentsMargins(
-            TARGET_GRID_MARGIN,
-            TARGET_GRID_MARGIN,
-            TARGET_GRID_MARGIN,
-            TARGET_GRID_MARGIN,
-        )
-        grid.setSpacing(TARGET_GRID_SPACING)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.target_grid = grid
         columns = 4
         for index, frequency in enumerate(self.frequencies):
-            target = Ch4FlickerTarget(TARGET_SYMBOLS[index], frequency)
+            cell = Ch4TargetCell(TARGET_SYMBOLS[index], frequency)
+            target = cell.flicker_target
+            self.target_cells.append(cell)
             self.targets.append(target)
-            grid.addWidget(target, index // columns, index % columns)
-            grid.setColumnStretch(index % columns, 1)
-            grid.setRowStretch(index // columns, 1)
+            grid.addWidget(cell, index // columns, index % columns)
         root.addLayout(grid, 1)
+        self._on_screen_changed(QGuiApplication.primaryScreen())
 
         self._is_fullscreen = False
         self._top_bar_visible = True
         self._windowed_size = QSize(self.size())
+
+    def apply_physical_target_layout(self, screen):
+        """按窗口当前屏幕重算 5 cm 刺激块与物理网格间距。"""
+        layout = target_layout_pixels(screen)
+        self.target_grid.setHorizontalSpacing(layout.horizontal_spacing)
+        self.target_grid.setVerticalSpacing(layout.vertical_spacing)
+        for cell in self.target_cells:
+            cell.flicker_target.setFixedSize(
+                layout.block_width, layout.block_height
+            )
+            cell.symbol_label.setFixedWidth(layout.block_width)
+            cell.setFixedWidth(layout.block_width)
+        self._fit_window_to_screen(screen)
+        self.physical_layout_valid = True
+        self.start_button.setEnabled(True)
+        screen_name = screen.name() if hasattr(screen, "name") else "未知屏幕"
+        logger.info(
+            "SSVEP target layout on %s: block=%dx%d Qt px, spacing=%dx%d Qt px",
+            screen_name,
+            layout.block_width,
+            layout.block_height,
+            layout.horizontal_spacing,
+            layout.vertical_spacing,
+        )
+        return layout
+
+    def _fit_window_to_screen(self, screen):
+        """让普通窗口适配目标屏；固定物理布局放不下时明确失败。"""
+        available_geometry = getattr(screen, "availableGeometry", None)
+        if available_geometry is None:
+            return
+        available = available_geometry()
+        if not available.isValid():
+            raise RuntimeError("屏幕没有有效的可用显示区域")
+
+        self.layout().activate()
+        minimum = self.minimumSizeHint()
+        if (
+            minimum.width() > available.width()
+            or minimum.height() > available.height()
+        ):
+            raise RuntimeError(
+                "屏幕可用区域无法完整容纳 5 cm 刺激块和目标间距"
+            )
+
+        desired = self.sizeHint().expandedTo(minimum)
+        windowed_size = QSize(
+            min(desired.width(), available.width()),
+            min(desired.height(), available.height()),
+        )
+        self._windowed_size = windowed_size
+        if getattr(self, "_is_fullscreen", False):
+            return
+
+        self.resize(windowed_size)
+        x = min(
+            max(self.x(), available.left()),
+            available.right() - windowed_size.width() + 1,
+        )
+        y = min(
+            max(self.y(), available.top()),
+            available.bottom() - windowed_size.height() + 1,
+        )
+        self.move(x, y)
+
+    def _connect_screen_layout_updates(self):
+        handle = self.windowHandle()
+        if handle is None:
+            return
+        if handle is not self._screen_layout_handle:
+            handle.screenChanged.connect(self._on_screen_changed)
+            self._screen_layout_handle = handle
+        screen = handle.screen()
+        if screen is not None:
+            self._on_screen_changed(screen)
+
+    def _connect_screen_metrics_updates(self, screen):
+        if screen is self._metrics_screen:
+            return
+        if self._metrics_screen is not None:
+            for signal_name in SCREEN_METRIC_SIGNALS:
+                try:
+                    getattr(self._metrics_screen, signal_name).disconnect(
+                        self._on_screen_metrics_changed
+                    )
+                except (AttributeError, TypeError):
+                    pass
+        self._metrics_screen = screen
+        for signal_name in SCREEN_METRIC_SIGNALS:
+            signal = getattr(screen, signal_name, None)
+            if signal is not None:
+                signal.connect(self._on_screen_metrics_changed)
+
+    def _on_screen_metrics_changed(self, *_args):
+        screen = self._layout_screen
+        if screen is None:
+            return
+        was_started = self.started
+        if was_started:
+            self.stop()
+        self._on_screen_changed(screen)
+        if was_started and self.physical_layout_valid:
+            self.phase_label.setText(
+                "显示器参数已变化，范式已停止；请重新开始"
+            )
+
+    def _on_screen_changed(self, screen):
+        screen_changed = (
+            self._layout_screen is not None and screen is not self._layout_screen
+        )
+        restart_required = self.started and screen_changed
+        if restart_required:
+            self.stop()
+        self._layout_screen = screen
+        self._connect_screen_metrics_updates(screen)
+        try:
+            if self._refresh_rate_override is None:
+                self.refresh_rate = measure_refresh_rate(screen=screen)
+                self._recompute_frame_timing()
+            self.apply_physical_target_layout(screen)
+        except (RuntimeError, ValueError) as exc:
+            if self.started:
+                self.stop()
+            self.physical_layout_valid = False
+            self.start_button.setEnabled(False)
+            logger.error("无法按新屏幕重算 SSVEP 物理布局：%s", exc)
+            self.phase_label.setText(f"显示器物理尺寸不可用：{exc}")
+            return
+        if restart_required:
+            self.phase_label.setText("显示器已更换，范式已停止；请重新开始")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._connect_screen_layout_updates()
 
     def _current_paradigm_label(self, phase=None):
         phase = self.phase if phase is None else phase
@@ -648,8 +900,32 @@ class Ch4ParadigmWindow(QWidget):
 
     # ---------------- 启停 ----------------
 
+    def _toggle_recording(self):
+        if self.recording_controller is None:
+            return
+        if self.recording_controller.is_recording():
+            self.recording_controller.stop_recording()
+        else:
+            self.recording_controller.start_recording()
+
+    def _update_record_button(self, is_recording):
+        if is_recording:
+            self.record_button.setText("停止记录")
+            self.record_button.setStyleSheet("color:#fca5a5;")
+        else:
+            self.record_button.setText("记录")
+            self.record_button.setStyleSheet("")
+
+    def update_recording_state(self, is_recording):
+        self._update_record_button(is_recording)
+
     def start(self):
         if self.started:
+            return
+        if not self.physical_layout_valid:
+            self.phase_label.setText(
+                "显示器物理尺寸不可用，不能保证 5 cm 刺激块；无法开始"
+            )
             return
 
         self.sampling_rate = int(self.srate_box.value())
@@ -658,14 +934,14 @@ class Ch4ParadigmWindow(QWidget):
 
         try:
             if self.analysis_enabled:
-                self.analyzer = OnlineSSVEPAnalyzer(
+                from ssvep_online_analyzer import MultiAlgorithmSSVEPAnalyzer
+                self.analyzer = MultiAlgorithmSSVEPAnalyzer(
                     sampling_rate=self.sampling_rate,
                     frequencies=self.frequencies,
-                    # 识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）
                     window_seconds=self.stimulus_seconds,
                     update_seconds=ANALYZER_UPDATE_SECONDS,
-                    backend=self.backend,
-                    allow_fallback=False,
+                    n_harmonics=5,
+                    backends=self.backends,
                 )
             else:
                 self.analyzer = None
@@ -684,6 +960,14 @@ class Ch4ParadigmWindow(QWidget):
             self.analyzer = None
             return
 
+        # 宿主模式下：若尚未录制，自动开始共享录制会话
+        if self.recording_controller is not None and not self.recording_controller.is_recording():
+            self.recording_controller.start_recording()
+        else:
+            self.update_recording_state(
+                self.recording_controller is not None and self.recording_controller.is_recording()
+            )
+
         self.started = True
         self.total_trials = 0
         self.correct_trials = 0
@@ -700,6 +984,7 @@ class Ch4ParadigmWindow(QWidget):
         self._enter_cue()
 
     def stop(self):
+        was_started = self.started
         self.started = False
         self.frame_timer.stop()
         self.data_timer.stop()
@@ -713,6 +998,10 @@ class Ch4ParadigmWindow(QWidget):
         for target in self.targets:
             target.set_cued(False)
             target.set_active(False)
+        if was_started:
+            self.event_occurred.emit(
+                {"event": "none", "target": "", "frequency_hz": ""}
+            )
 
     # ---------------- 时序状态机（按帧计数驱动） ----------------
 
@@ -832,24 +1121,49 @@ class Ch4ParadigmWindow(QWidget):
         if data is None or data.shape[0] == 0:
             return
 
-        result = self.analyzer.update(data)
-        if result is None:
+        results = self.analyzer.update(data)
+        if not results:
             return
-        if not result.valid:
+
+        # 更新各后端最新结果到界面
+        self._latest_predictions = {
+            backend: result for backend, result in results.items() if result.valid
+        }
+        self._update_multi_algorithm_display()
+
+        # 取默认后端（scca 或第一个）作为主结果更新 result_label
+        primary_backend = "scca" if "scca" in results else next(iter(results))
+        primary_result = results[primary_backend]
+        if not primary_result.valid:
             if self.phase == "stimulus":
                 self.result_label.setText("结果：--")
             return
         if self.phase != "stimulus":
             return
 
-        symbol = TARGET_SYMBOLS[result.label - 1]
+        symbol = TARGET_SYMBOLS[primary_result.label - 1]
         result_text = (
-            f"结果：{symbol} | {result.frequency:.1f} Hz "
-            f"置信度 {result.confidence:.2f}"
+            f"结果：{symbol} | {primary_result.frequency:.1f} Hz "
+            f"置信度 {primary_result.confidence:.2f}"
         )
         self.result_label.setText(result_text)
-        # 刺激段内保留最近一次判定，trial 结束即取窗尾数据判定结果
-        self._last_result = result
+        self._last_result = primary_result
+
+    def _update_multi_algorithm_display(self):
+        if not getattr(self, "_algorithm_display", None):
+            return
+        lines = []
+        for backend in self.backends:
+            result = self._latest_predictions.get(backend)
+            if result is None:
+                lines.append(f"{backend.upper()}: --")
+            else:
+                symbol = TARGET_SYMBOLS[result.label - 1]
+                lines.append(
+                    f"{backend.upper()}: {symbol} {result.frequency:.1f}Hz "
+                    f"置信度{result.confidence:.2f}"
+                )
+        self._algorithm_display.setText("\n".join(lines))
 
     def _finish_trial(self):
         if self.current_target is None:
@@ -858,12 +1172,12 @@ class Ch4ParadigmWindow(QWidget):
         target_label = self.current_target
         target_symbol = TARGET_SYMBOLS[target_label - 1]
 
-        predicted_label = None
+        primary_predicted = None
         if self._last_result is not None:
-            predicted_label = self._last_result.label
-            predicted_symbol = TARGET_SYMBOLS[predicted_label - 1]
-            correct = predicted_label == target_label
-            self._set_comparison(predicted_label)
+            primary_predicted = self._last_result.label
+            predicted_symbol = TARGET_SYMBOLS[primary_predicted - 1]
+            correct = primary_predicted == target_label
+            self._set_comparison(primary_predicted)
             if correct:
                 self.correct_trials += 1
                 QApplication.beep()  # 识别正确发声反馈
@@ -887,15 +1201,24 @@ class Ch4ParadigmWindow(QWidget):
                 f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
             )
 
-        self._completed_comparison = (target_label, predicted_label)
-        self._set_comparison(predicted_label)
+        # 多算法对比统计
+        for backend, result in self._latest_predictions.items():
+            if backend not in self._trial_counts:
+                continue
+            self._trial_counts[backend] += 1
+            if result.label == target_label:
+                self._correct_counts[backend] += 1
+        self._update_multi_algorithm_accuracy()
+
+        self._completed_comparison = (target_label, primary_predicted)
+        self._set_comparison(primary_predicted)
 
         if self.on_trial_result is not None:
             self.on_trial_result(
                 {
                     "trial": self.total_trials,
                     "target": target_label,
-                    "predicted": predicted_label,
+                    "predicted": primary_predicted,
                     "correct": correct,
                 }
             )
@@ -906,7 +1229,7 @@ class Ch4ParadigmWindow(QWidget):
                     {
                         "trial": self.total_trials,
                         "target": target_label,
-                        "predicted": predicted_label,
+                        "predicted": primary_predicted,
                         "correct": correct,
                     }
                 )
@@ -918,7 +1241,7 @@ class Ch4ParadigmWindow(QWidget):
                 "event": "trial_result",
                 "target": target_label,
                 "frequency_hz": float(self.frequencies[target_label - 1]),
-                "prediction": predicted_label or "",
+                "prediction": primary_predicted or "",
                 "correct": int(correct),
             }
         )
@@ -926,7 +1249,25 @@ class Ch4ParadigmWindow(QWidget):
         if self.max_trials is not None and self.total_trials >= self.max_trials:
             self.stop()
 
+    def _update_multi_algorithm_accuracy(self):
+        if getattr(self, "_algorithm_display", None) is None:
+            return
+        # 在主显示区追加一行各后端正确率
+        parts = []
+        for backend in self.backends:
+            correct = self._correct_counts.get(backend, 0)
+            total = self._trial_counts.get(backend, 0)
+            if total:
+                parts.append(f"{backend.upper()} {correct}/{total}")
+        if parts:
+            current = self._algorithm_display.text()
+            lines = [line for line in current.splitlines() if not line.startswith("统计")]
+            lines.append("统计 " + "  ".join(parts))
+            self._algorithm_display.setText("\n".join(lines))
+
     def closeEvent(self, event):
+        if self.recording_controller is not None and self.recording_controller.is_recording():
+            self.recording_controller.stop_recording()
         self.stop()
         self.window_closed.emit()
         event.accept()
