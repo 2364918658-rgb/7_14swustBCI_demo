@@ -97,31 +97,36 @@ def _start_paused(window):
     window.data_timer.stop()
 
 
-def _sleep_with_event_loop(qapp, seconds):
-    """真实 sleep 时持续驱动 Qt 事件循环，让 frame_timer 有机会触发。
+def _wait_until(qapp, predicate, timeout=10.0):
+    """持续驱动 Qt 事件循环直到 predicate() 为 True 或超时；返回是否到达。
 
     纯 time.sleep 会阻塞主线程，QTimer 不跑 → 状态机不推进。
-    """
-    deadline = time.perf_counter() + seconds
-    while time.perf_counter() < deadline:
-        qapp.processEvents()
-        time.sleep(0.005)
-
-
-def _sleep_until_phase_changes(qapp, window, target_phase, timeout=10.0):
-    """等到 window.phase 变成 target_phase 或超时；返回是否到达。
-
-    用于避免硬编码 sleep 时长引发的 timer drift 问题：
-    Windows offscreen 下 QTimer 漂移可达 0.5-1 s，硬 sleep 容易
-    「过头」或「不到位」，让断言误判。
+    用于避免硬编码 sleep 时长引发的 Windows QTimer timer drift 问题：
+    offscreen 下 QTimer 漂移可达 0.5-1 s，硬 sleep 容易「过头」或「不到位」，
+    让断言误判；改用轮询等到目标状态。
     """
     deadline = time.perf_counter() + timeout
     while time.perf_counter() < deadline:
-        if window.phase == target_phase:
+        if predicate():
             return True
         qapp.processEvents()
         time.sleep(0.005)
-    return window.phase == target_phase
+    return predicate()
+
+
+def _sleep_with_event_loop(qapp, seconds):
+    """真实 sleep `seconds` 秒，期间持续驱动 Qt 事件循环。
+
+    等价于 `_wait_until(lambda: time.perf_counter() >= deadline, timeout=seconds)`，
+    但保留此名称便于在测试里表达「单纯等够时长」而不引入具体谓词。
+    """
+    deadline = time.perf_counter() + seconds
+    _wait_until(qapp, lambda: time.perf_counter() >= deadline, timeout=seconds + 1.0)
+
+
+def _sleep_until_phase_changes(qapp, window, target_phase, timeout=10.0):
+    """等到 window.phase 变成 target_phase 或超时；返回是否到达。"""
+    return _wait_until(qapp, lambda: window.phase == target_phase, timeout=timeout)
 
 
 # ---------------- 1. 刷新率校验 ----------------
