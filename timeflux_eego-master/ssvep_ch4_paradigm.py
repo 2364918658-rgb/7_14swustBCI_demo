@@ -75,7 +75,11 @@ MODULE_DIR = Path(__file__).resolve().parent
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
-from ssvep_online_analyzer import DEFAULT_BACKEND, OnlineSSVEPAnalyzer  # noqa: E402
+from ssvep_online_analyzer import (  # noqa: E402
+    DEFAULT_BACKEND,
+    OnlineSSVEPAnalyzer,
+    SUPPORTED_BACKENDS,
+)
 from eego_source import EegoSource  # noqa: E402
 from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
 from paradigm_labels import (  # noqa: E402
