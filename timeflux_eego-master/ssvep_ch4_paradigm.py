@@ -370,8 +370,11 @@ class Ch4ParadigmWindow(QWidget):
         simulate=True,
         refresh_rate=None,
         stimulus_seconds=2.0,
-        # 默认 2 s：cue 段承担「注视转移 + 眼部缓冲」功能（2026-08-04 与
-        # 用户确认的实机决策）。论文 cue 本来就是提示期，延长属论文内手段；
+        # 默认 2 s：单次 trial 闪烁时长，对齐 IntegratedSSVEPParadigmWindow
+        # 的 stimulus_seconds（同样 2 s，见 CONTEXT.md「识别窗口」条目与
+        # 2026-08-13 在线/离线 trial 时长统一决策）。
+        # cue 段承担「注视转移 + 眼部缓冲」功能（2026-08-04 与用户确认的实机
+        # 决策），论文 cue 本来就是提示期，延长属论文内手段；
         # 输出周期 = cue 2 s + 刺激 2 s + 休息/结果对比 1 s = 5 s
         cue_seconds=2.0,
         feedback_seconds=1.0,
@@ -410,12 +413,14 @@ class Ch4ParadigmWindow(QWidget):
         self.refresh_rate = measure_refresh_rate(override=refresh_rate)
         if self.offline:
             # 离线采集模式：在构造期固定三参数，调用者再传也覆盖——
-            # 5 s 闪烁 + 1 s 休息 + 随机 cue + 关分析是当前系统约定；
-            # 工单 06 离线分析 pipeline 期望的硬约定。"feedback_seconds"
-            # 在离线模式下语义是"休息段"（不播放结果、不响 beep），与在线
-            # 模式下的 1 s 结果对比是同名不同物的两个相位，命名沿用原字段以
-            # 减少 viewer 侧字段数膨胀，运行时仅用于驱动时序帧数。
-            self.stimulus_seconds = 5.0
+            # 2 s 闪烁 + 1 s 休息 + 随机 cue + 关分析是当前系统约定
+            # （2026-08-13 在线/离线 trial 时长统一决策，闪烁时长对齐
+            # IntegratedSSVEPParadigmWindow.stimulus_seconds = 2 s）；工单 06
+            # 离线分析 pipeline 期望的硬约定。"feedback_seconds" 在离线模式下
+            # 语义是 "休息段"（不播放结果、不响 beep），与在线模式下的 1 s 结果
+            # 对比是同名不同物的两个相位，命名沿用原字段以减少 viewer 侧字段数
+            # 膨胀，运行时仅用于驱动时序帧数。
+            self.stimulus_seconds = 2.0
             self.feedback_seconds = 1.0
             self.trial_order = "random"
             self.analysis_enabled = False

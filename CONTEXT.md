@@ -41,5 +41,5 @@
 - **阻抗自动刷新（5 s，不中断采集）**：阻抗显示界面打开后，每 5 秒自动刷新一次颜色与数值；刷新仅重读已有阻抗数据源或更新界面，不重新打开独占式阻抗流，避免中断 EEG 采集/记录/范式。
 - **CPz / GND 作为辅助阻抗电极**：`CPz`（参考电极）和 `AFz`（地电极）不加入 64 个 EEG 数据通道选择；仅在阻抗检测图中以辅助电极形式显示，并参与阈值着色。
 - **在线多算法识别对比**：范式窗口或 ViewerPage 中可同时运行多个 SSVEP 识别后端（SCCA、FBCCA、ECCA、TRCA 等），分别显示各后端的识别结果与正确率，用于系统联调而非最终准确率评测。
-- **启动页存档记录按钮**：`SelectionPage`（启动页）增加“存档记录”按钮；点击后直接进入离线采集模式（只记录原始 EEG 与 paradigm_label，不启动范式、不运行算法），作为保留的快速采集入口。
+- **trial 闪烁时长统一为 2 秒**：`IntegratedSSVEPParadigmWindow.stimulus_seconds`（viewer 内置 SSVEP 范式）与 `Ch4ParadigmWindow.__init__` 默认 `stimulus_seconds`（第4章采样正弦范式，离线分支也同步）均为 2 秒。cue_seconds 在两个范式上仍保持原值（IntegratedSSVEPParadigmWindow = 1 s，Ch4ParadigmWindow = 2 s）。
 - **120 Hz 刷新率支持**：刷新率合法范围保持 30–240 Hz，包含 120 Hz；刺激频率统一使用 8–15 Hz 整数频率，与 120 Hz 刷新率兼容（周期为整数帧）。

@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Tests for the viewer launch page (SelectionPage) mode selection and archive button."""
+"""Tests for the viewer launch page (SelectionPage) online/offline mode selector."""
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 MODULE_DIR = Path(__file__).resolve().parent.parent
@@ -30,13 +29,12 @@ class StartSpy:
         self.calls.append(kwargs)
 
 
-def test_selection_page_has_mode_and_archive_buttons(app):
+def test_selection_page_has_mode_selector(app):
     spy = StartSpy()
     page = SelectionPage(spy)
 
     assert page.mode_box is not None
     assert page.mode_box.count() == 2
-    assert page.archive_button is not None
     assert page.start_button is not None
 
 
@@ -54,7 +52,7 @@ def test_online_mode_starts_without_recording(app):
     assert call["start_recording"] is False
 
 
-def test_offline_mode_and_archive_button_start_recording(app):
+def test_offline_mode_starts_without_recording(app):
     spy = StartSpy()
     page = SelectionPage(spy)
     page.selected_channels = ["PZ", "POZ", "O1"]
@@ -66,9 +64,3 @@ def test_offline_mode_and_archive_button_start_recording(app):
     call = spy.calls[0]
     assert call["offline"] is True
     assert call["start_recording"] is False
-
-    page.archive_button.click()
-    assert len(spy.calls) == 2
-    call = spy.calls[1]
-    assert call["offline"] is True
-    assert call["start_recording"] is True

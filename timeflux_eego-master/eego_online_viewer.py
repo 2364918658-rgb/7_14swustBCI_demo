@@ -814,13 +814,6 @@ class SelectionPage(QWidget):
         self.start_button.setMinimumHeight(40)
         self.start_button.clicked.connect(self._start)
 
-        self.archive_button = QPushButton("存档记录")
-        self.archive_button.setMinimumHeight(40)
-        self.archive_button.setToolTip(
-            "以离线采集模式直接开始记录原始 EEG（不启动算法与范式）"
-        )
-        self.archive_button.clicked.connect(self._start_archive)
-
         self.settings_controls.addWidget(QLabel("采样率"))
         self.settings_controls.addWidget(self.srate)
         self.settings_controls.addWidget(QLabel("参考量程"))
@@ -831,7 +824,6 @@ class SelectionPage(QWidget):
         self.action_controls.addWidget(mode_label)
         self.action_controls.addWidget(self.mode_box)
         self.action_controls.addStretch(1)
-        self.action_controls.addWidget(self.archive_button)
         self.action_controls.addWidget(self.start_button)
 
         controls.addLayout(self.settings_controls)
@@ -920,22 +912,6 @@ class SelectionPage(QWidget):
             simulate=bool(self.source_mode.currentData()),
             offline=bool(self.mode_box.currentData()),
             start_recording=False,
-        )
-
-    def _start_archive(self):
-        channels = self.selected_channels
-        if not channels:
-            QMessageBox.warning(self, "请选择电极", "至少选择一个电极后再开始。")
-            return
-        selected = set(channels)
-        self.on_start(
-            channels=channels,
-            mask_names=build_reference_mask_names(selected),
-            sampling_rate=self.srate.value(),
-            reference_range=float(self.range_box.currentData()),
-            simulate=bool(self.source_mode.currentData()),
-            offline=True,
-            start_recording=True,
         )
 
 
@@ -2287,7 +2263,7 @@ class IntegratedSSVEPParadigmWindow(QWidget):
 
     rest_seconds = 4.0
     cue_seconds = 1.0
-    stimulus_seconds = 4.0
+    stimulus_seconds = 2.0
     feedback_seconds = 1.0
     interval_seconds = 0.8
     analysis_start_seconds = 2.0
