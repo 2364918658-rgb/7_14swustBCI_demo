@@ -16,9 +16,14 @@
 4. trial 时序：提示（cue，黄色边框标记目标，默认 2 s，兼作
    注视转移与眼部缓冲）→ 注视闪烁 2 s（--stimulus-seconds 可切 3 s）
    → 1 s 休息/结果对比。每个 trial 在刺激段结束时输出一个识别结果；
-5. 识别使用 OnlineSSVEPAnalyzer 的 SCCA 后端（标准 CCA，基频+二次谐波
-   参考信号），识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）。trial 结束
-   时取窗尾数据的最后一次判定结果，不做滑动投票；
+5. 识别主结果使用 OnlineSSVEPAnalyzer 的单后端（2026-08-13 决策：
+   多算法对比面板已删，因为对比行数变化会让顶部布局瞬间抖动；
+   详见 CONTEXT.md 反转「在线多算法识别对比」决策条目）。默认
+   backend 是 scca（与仓库历史一致，e2495a1 / c3a5eb3 / e5658bd
+   commit 都是 scca）；用户启动后可在 SelectionPage.algorithm_box
+   切到 fbscca（对谐波更鲁棒）或 harmonic_power（无 MetaBCI 时的
+   回退方案）。识别窗长与刺激时长联动（2 s 刺激用 2 s 窗）。trial
+   结束时取窗尾数据的最后一次判定结果，不做滑动投票。
 6. 双数据源：SimulatedSource（按当前 cue 目标合成 9 导信号：基频 +
    二次谐波 + 高斯噪声，无硬件演示）与 EegoSource（沿用 eego_record
    的 EegoDriver，接口保持可接）。
@@ -70,7 +75,7 @@ MODULE_DIR = Path(__file__).resolve().parent
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
-from ssvep_online_analyzer import OnlineSSVEPAnalyzer  # noqa: E402
+from ssvep_online_analyzer import DEFAULT_BACKEND, OnlineSSVEPAnalyzer  # noqa: E402
 from eego_source import EegoSource  # noqa: E402
 from metabci.brainstim.sampled_sinusoid import sampled_sinusoid_value  # noqa: E402
 from paradigm_labels import (  # noqa: E402
@@ -379,7 +384,7 @@ class Ch4ParadigmWindow(QWidget):
         cue_seconds=2.0,
         feedback_seconds=1.0,
         trial_order="random",
-        backend="scca",
+        backend=DEFAULT_BACKEND,
         max_trials=None,
         on_trial_result=None,
         external_source=None,
@@ -387,7 +392,6 @@ class Ch4ParadigmWindow(QWidget):
         offline=False,
         command_consumer=None,
         recording_controller=None,
-        backends=None,
     ):
         super().__init__()
         self.setWindowTitle("SSVEP 第4章 采样正弦编码范式")
@@ -435,7 +439,11 @@ class Ch4ParadigmWindow(QWidget):
         self.backend = backend
         self.max_trials = max_trials
         self.on_trial_result = on_trial_result
-        self.backends = backends if backends is not None else ["scca", "fbscca", "harmonic_power"]
+        # 2026-08-13 决策：单一后端，不再做多算法对比。用户可在启动页选择
+        # fbscca / scca / harmonic_power；运行时只显示主识别结果（顶部 result_label
+        # + accuracy_label），不再渲染算法对比面板。
+        from ssvep_online_analyzer import validate_backend
+        self.backend = validate_backend(str(backend))
 
         self.frequencies = CH4_FREQUENCIES.astype(np.float64)
 
@@ -449,6 +457,7 @@ class Ch4ParadigmWindow(QWidget):
         self.correct_trials = 0
         self.phase = "idle"
         self._phase_frame = 0  # 当前阶段已经过的帧数
+        self._phase_started_at = 0.0  # 当前阶段开始时的 perf_counter()（秒）
         self.frame_n = -1  # 刺激段帧序号 n（首帧为 0）
         self._last_result = None  # 刺激段内最近一次有效判定（窗尾判定用）
         self._sequential_next = 0
@@ -463,9 +472,6 @@ class Ch4ParadigmWindow(QWidget):
         self._screen_layout_handle = None
         self._layout_screen = None
         self._metrics_screen = None
-        self._latest_predictions = {}
-        self._correct_counts = {backend: 0 for backend in self.backends}
-        self._trial_counts = {backend: 0 for backend in self.backends}
         self._build_ui()
 
         # 渲染定时器：间隔按实测刷新率 R 设置
@@ -537,15 +543,13 @@ class Ch4ParadigmWindow(QWidget):
         self.comparison_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self._refresh_comparison_panel()
         self.phase_label = QLabel("阶段：待机")
-        self.phase_label.setFont(QFont(UI_FONT_FAMILY, 15, QFont.Weight.Bold))
+        self.phase_label.setFont(QFont(UI_FONT_FAMILY, 12, QFont.Weight.Bold))
+        # 12 足够显示「阶段：刺激 | 请看 G (14.0 Hz)」不换行；
+        # 旧值 15 在某些屏幕宽度下会因中文+空格+数字字符总长超列宽被 QGridLayout 换行。
         self.result_label = QLabel("结果：--")
         self.result_label.setFont(QFont(UI_FONT_FAMILY, 13))
         self.accuracy_label = QLabel("正确率：--")
         self.accuracy_label.setFont(QFont(UI_FONT_FAMILY, 12))
-        self._algorithm_display = QLabel("算法对比：--")
-        self._algorithm_display.setFont(QFont(UI_FONT_FAMILY, 10))
-        self._algorithm_display.setStyleSheet("color:#a1a1aa;")
-        self._algorithm_display.setWordWrap(True)
 
         self.srate_box = QSpinBox()
         self.srate_box.setRange(128, 5000)
@@ -594,7 +598,6 @@ class Ch4ParadigmWindow(QWidget):
         top.addWidget(self.phase_label, 0, 1)
         top.addWidget(self.result_label, 0, 2)
         top.addWidget(self.accuracy_label, 1, 2)
-        top.addWidget(self._algorithm_display, 2, 1, 1, 2)
         top.addWidget(QLabel("采样率"), 0, 3)
         top.addWidget(self.srate_box, 0, 4)
         top.addWidget(QLabel("量程"), 1, 3)
@@ -624,7 +627,6 @@ class Ch4ParadigmWindow(QWidget):
             self.phase_label,
             self.result_label,
             self.accuracy_label,
-            self._algorithm_display,
             self.srate_box,
             self.range_box,
             self.simulate_box,
@@ -939,14 +941,14 @@ class Ch4ParadigmWindow(QWidget):
 
         try:
             if self.analysis_enabled:
-                from ssvep_online_analyzer import MultiAlgorithmSSVEPAnalyzer
-                self.analyzer = MultiAlgorithmSSVEPAnalyzer(
+                from ssvep_online_analyzer import OnlineSSVEPAnalyzer
+                self.analyzer = OnlineSSVEPAnalyzer(
                     sampling_rate=self.sampling_rate,
                     frequencies=self.frequencies,
                     window_seconds=self.stimulus_seconds,
                     update_seconds=ANALYZER_UPDATE_SECONDS,
                     n_harmonics=5,
-                    backends=self.backends,
+                    backend=self.backend,
                 )
             else:
                 self.analyzer = None
@@ -1044,6 +1046,7 @@ class Ch4ParadigmWindow(QWidget):
             self._completed_comparison = None
         self.phase = "cue"
         self._phase_frame = 0
+        self._phase_started_at = time.perf_counter()
         self.current_target = self._pick_next_target()
         self._last_result = None
         self.result_label.setText("结果：--")
@@ -1061,6 +1064,7 @@ class Ch4ParadigmWindow(QWidget):
     def _enter_stimulus(self):
         self.phase = "stimulus"
         self._phase_frame = 0
+        self._phase_started_at = time.perf_counter()
         # 帧序号 n 从刺激段开始计数，首帧为 0
         self.frame_n = -1
         self._last_result = None
@@ -1084,18 +1088,27 @@ class Ch4ParadigmWindow(QWidget):
         self._finish_trial()
         self.phase = "feedback"
         self._phase_frame = 0
+        self._phase_started_at = time.perf_counter()
         for target in self.targets:
             target.set_active(False)
         self._emit_phase_event("feedback")
 
     def _on_frame(self):
-        """渲染定时器 tick：每 tick 对应一帧，相位只由帧序号推进。"""
+        """渲染定时器 tick：每 tick 画一帧，状态机按真实经过时间推进。
+
+        - 帧渲染（亮度、边框）按 frame_n 序号生成，与 QTimer 实际触发频率解耦。
+        - 状态切换用 time.perf_counter() - _phase_started_at 判定，避免
+          Windows QTimer 精度上限（≈15.6 ms）让 cue/stimulus 阶段被
+          拉长到 5-10 秒（即便 QScreen 报告 120 / 240 Hz）。
+        """
         if not self.started:
             return
         self._phase_frame += 1
+        now = time.perf_counter()
+        elapsed = now - self._phase_started_at
 
         if self.phase == "cue":
-            if self._phase_frame >= self.cue_frames:
+            if elapsed >= self.cue_seconds:
                 self._enter_stimulus()
         elif self.phase == "stimulus":
             self.frame_n += 1
@@ -1105,10 +1118,10 @@ class Ch4ParadigmWindow(QWidget):
                     target.frequency, TARGET_PHASE, self.frame_n, self.refresh_rate
                 )
                 target.set_brightness(float(value))
-            if self._phase_frame >= self.stimulus_frames:
+            if elapsed >= self.stimulus_seconds:
                 self._enter_feedback()
         elif self.phase == "feedback":
-            if self._phase_frame >= self.feedback_frames:
+            if elapsed >= self.feedback_seconds:
                 self._enter_cue()
 
     # ---------------- 数据与识别 ----------------
@@ -1130,15 +1143,10 @@ class Ch4ParadigmWindow(QWidget):
         if not results:
             return
 
-        # 更新各后端最新结果到界面
-        self._latest_predictions = {
-            backend: result for backend, result in results.items() if result.valid
-        }
-        self._update_multi_algorithm_display()
+        # 单后端识别：OnlineSSVEPAnalyzer.update 返回 SSVEPResult（不是 dict）。
+        # 2026-08-13 决策：删除多算法对比面板，只显示主结果。
+        primary_result = results
 
-        # 取默认后端（scca 或第一个）作为主结果更新 result_label
-        primary_backend = "scca" if "scca" in results else next(iter(results))
-        primary_result = results[primary_backend]
         if not primary_result.valid:
             if self.phase == "stimulus":
                 self.result_label.setText("结果：--")
@@ -1153,22 +1161,6 @@ class Ch4ParadigmWindow(QWidget):
         )
         self.result_label.setText(result_text)
         self._last_result = primary_result
-
-    def _update_multi_algorithm_display(self):
-        if not getattr(self, "_algorithm_display", None):
-            return
-        lines = []
-        for backend in self.backends:
-            result = self._latest_predictions.get(backend)
-            if result is None:
-                lines.append(f"{backend.upper()}: --")
-            else:
-                symbol = TARGET_SYMBOLS[result.label - 1]
-                lines.append(
-                    f"{backend.upper()}: {symbol} {result.frequency:.1f}Hz "
-                    f"置信度{result.confidence:.2f}"
-                )
-        self._algorithm_display.setText("\n".join(lines))
 
     def _finish_trial(self):
         if self.current_target is None:
@@ -1205,15 +1197,6 @@ class Ch4ParadigmWindow(QWidget):
             self.accuracy_label.setText(
                 f"正确率：{self.correct_trials}/{self.total_trials}（{accuracy:.1f}%）"
             )
-
-        # 多算法对比统计
-        for backend, result in self._latest_predictions.items():
-            if backend not in self._trial_counts:
-                continue
-            self._trial_counts[backend] += 1
-            if result.label == target_label:
-                self._correct_counts[backend] += 1
-        self._update_multi_algorithm_accuracy()
 
         self._completed_comparison = (target_label, primary_predicted)
         self._set_comparison(primary_predicted)
@@ -1254,22 +1237,6 @@ class Ch4ParadigmWindow(QWidget):
         if self.max_trials is not None and self.total_trials >= self.max_trials:
             self.stop()
 
-    def _update_multi_algorithm_accuracy(self):
-        if getattr(self, "_algorithm_display", None) is None:
-            return
-        # 在主显示区追加一行各后端正确率
-        parts = []
-        for backend in self.backends:
-            correct = self._correct_counts.get(backend, 0)
-            total = self._trial_counts.get(backend, 0)
-            if total:
-                parts.append(f"{backend.upper()} {correct}/{total}")
-        if parts:
-            current = self._algorithm_display.text()
-            lines = [line for line in current.splitlines() if not line.startswith("统计")]
-            lines.append("统计 " + "  ".join(parts))
-            self._algorithm_display.setText("\n".join(lines))
-
     def closeEvent(self, event):
         if self.recording_controller is not None and self.recording_controller.is_recording():
             self.recording_controller.stop_recording()
@@ -1302,7 +1269,7 @@ def main():
     parser.add_argument(
         "--trial-order", choices=["random", "sequential"], default="random"
     )
-    parser.add_argument("--backend", choices=["scca", "fbscca"], default="scca")
+    parser.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=DEFAULT_BACKEND)
     parser.add_argument(
         "--offline",
         action="store_true",

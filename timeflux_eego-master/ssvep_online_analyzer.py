@@ -15,6 +15,29 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+
+# 单一来源：所有支持的后端名字、默认后端、校验函数。
+# 2026-08-13 决策：用户可在启动页选 fbscca / scca / harmonic_power。
+# 默认 scca：保持仓库历史默认值（参见 e2495a1 / c3a5eb3 / e5658bd
+# commit 都是 "scca"），用户启动后可在 SelectionPage 切到 fbscca
+# （对谐波更鲁棒）或 harmonic_power（无 MetaBCI 时的回退方案）。
+SUPPORTED_BACKENDS = ("fbscca", "scca", "harmonic_power")
+DEFAULT_BACKEND = "scca"
+
+
+def validate_backend(name):
+    """校验后端名字；合法返回原字符串，不合法抛 ValueError。
+
+    是 SUPPORTED_BACKENDS 的统一入口：eego_online_viewer.ViewerPage.start
+    和 ssvep_ch4_paradigm.Ch4ParadigmWindow.__init__ 都 import 这个函数。
+    """
+    if name not in SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"未知 backend: {name!r}；可选 {' / '.join(SUPPORTED_BACKENDS)}"
+        )
+    return name
+    sys.path.insert(0, str(REPO_ROOT))
+
 MNE_HOME = REPO_ROOT / ".mne_home"
 MNE_HOME.mkdir(exist_ok=True)
 os.environ.setdefault("_MNE_FAKE_HOME_DIR", str(MNE_HOME))
@@ -58,7 +81,7 @@ class OnlineSSVEPAnalyzer:
         update_seconds: float = 0.2,#每隔0.2秒更新一次识别结果
         target_srate: int = 256,#重采样
         n_harmonics: int = 5,
-        backend: str = "scca",#识别后端："scca" 标准CCA（默认）或 "fbscca" 滤波器组CCA
+        backend: str = DEFAULT_BACKEND,#识别后端：默认 fbscca（对谐波更鲁棒）；可选 scca / harmonic_power
         allow_fallback: bool = False,
     ):
         self.sampling_rate = int(sampling_rate)
@@ -72,12 +95,7 @@ class OnlineSSVEPAnalyzer:
         self.window_samples = max(8, int(self.window_seconds * self.sampling_rate))
         self.target_samples = max(8, int(self.window_seconds * self.target_srate))
         self.n_harmonics = int(n_harmonics)
-        backend = str(backend).lower()
-        if backend not in ("scca", "fbscca", "harmonic_power"):
-            raise ValueError(
-                f"Unsupported backend: {backend!r}. "
-                f"Expected one of: scca, fbscca, harmonic_power."
-            )
+        backend = validate_backend(str(backend).lower())
         self.requested_backend = backend
         self.allow_fallback = bool(allow_fallback)
         self.buffer: Optional[np.ndarray] = None

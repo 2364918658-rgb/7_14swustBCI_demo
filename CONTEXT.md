@@ -40,6 +40,6 @@
 - **关闭范式窗口即停止录制**：在宿主模式下关闭 `Ch4ParadigmWindow` 时，统一停止 `ViewerPage` 的录制会话并弹出保存对话框；不保留范式关闭后的继续录制，避免用户忘记停止而生成无标签尾段。
 - **阻抗自动刷新（5 s，不中断采集）**：阻抗显示界面打开后，每 5 秒自动刷新一次颜色与数值；刷新仅重读已有阻抗数据源或更新界面，不重新打开独占式阻抗流，避免中断 EEG 采集/记录/范式。
 - **CPz / GND 作为辅助阻抗电极**：`CPz`（参考电极）和 `AFz`（地电极）不加入 64 个 EEG 数据通道选择；仅在阻抗检测图中以辅助电极形式显示，并参与阈值着色。
-- **在线多算法识别对比**：范式窗口或 ViewerPage 中可同时运行多个 SSVEP 识别后端（SCCA、FBCCA、ECCA、TRCA 等），分别显示各后端的识别结果与正确率，用于系统联调而非最终准确率评测。
 - **trial 闪烁时长统一为 2 秒，提示期统一为 2 秒**：`IntegratedSSVEPParadigmWindow.stimulus_seconds` 和 `Ch4ParadigmWindow.__init__` 默认 `stimulus_seconds`（第4章采样正弦范式，离线分支也同步）均为 2 秒。两个范式的 `cue_seconds` 统一为 2 秒。一次 trial 的核心时长 = cue 2 s + 刺激 2 s = 4 s，再加 feedback 1 s。
 - **120 Hz 刷新率支持**：刷新率合法范围保持 30–240 Hz，包含 120 Hz；刺激频率统一使用 8–15 Hz 整数频率，与 120 Hz 刷新率兼容（周期为整数帧）。
+- **在线识别后端由用户在启动页选择（2026-08-13 反转 2026-08-13 决策「在线多算法识别对比」）**：原决策允许多算法（scca / fbscca / harmonic_power 等）并行显示对比面板；2026-08-13 用户决策改回单后端：用户可在 `SelectionPage.algorithm_box` 选择 **scca**（默认，与仓库历史一致，e2495a1 / c3a5eb3 / e5658bd commit 都是 scca）/ **fbscca**（对谐波更鲁棒）/ **harmonic_power**（无 MetaBCI 时的回退方案）。`Ch4ParadigmWindow` 只接受单后端输入，运行时只显示主识别结果（顶部 result_label + accuracy_label），不再渲染算法对比面板——决策反转的根因是多行算法对比在 trial 过程中文本行数变化，会让顶部布局瞬间抖动。后端白名单、默认值、校验函数统一在 `ssvep_online_analyzer.py` 的 `SUPPORTED_BACKENDS` / `DEFAULT_BACKEND` / `validate_backend` 三个常量，ViewerPage.start 和 Ch4ParadigmWindow.__init__ 都从那里 import。

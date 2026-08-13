@@ -77,7 +77,7 @@ from eeglab_set_exporter import (
     write_eeglab_samples,
     write_eeglab_set,
 )
-from ssvep_online_analyzer import OnlineSSVEPAnalyzer
+from ssvep_online_analyzer import DEFAULT_BACKEND, OnlineSSVEPAnalyzer, SUPPORTED_BACKENDS, validate_backend
 from eego_source import (
     CHANNELS_64,
     build_reference_mask_names,
@@ -810,6 +810,21 @@ class SelectionPage(QWidget):
             lambda _index: self._update_readiness()
         )
 
+        # 在线识别算法选择（2026-08-13 决策：用户可自选；默认 scca
+        # 保持仓库历史默认值，e2495a1 / c3a5eb3 / e5658bd commit 都是 scca）
+        # 离线模式下隐藏——离线不运行算法，选项无意义
+        algo_label = QLabel("识别算法")
+        self.algorithm_box = QComboBox()
+        self.algorithm_box.addItem("SCCA（标准 CCA）", "scca")
+        self.algorithm_box.addItem("FBSCCA（滤波器组 CCA）", "fbscca")
+        self.algorithm_box.addItem("HARMONIC_POWER（谐波功率）", "harmonic_power")
+        self.algorithm_box.setFixedWidth(180)
+        self.algorithm_box.setToolTip(
+            "在线识别时使用的 SSVEP 识别算法；"
+            "默认 SCCA 与仓库历史一致；FBSCCA 对谐波更鲁棒；"
+            "HARMONIC_POWER 是无 MetaBCI 时的回退方案"
+        )
+
         self.start_button = QPushButton("开始")
         self.start_button.setMinimumHeight(40)
         self.start_button.clicked.connect(self._start)
@@ -823,8 +838,14 @@ class SelectionPage(QWidget):
         self.action_controls.addWidget(self.source_mode)
         self.action_controls.addWidget(mode_label)
         self.action_controls.addWidget(self.mode_box)
+        self.action_controls.addWidget(algo_label)
+        self.action_controls.addWidget(self.algorithm_box)
         self.action_controls.addStretch(1)
         self.action_controls.addWidget(self.start_button)
+
+        # 离线模式下隐藏算法选择（离线不运行算法）
+        self.mode_box.currentIndexChanged.connect(self._on_mode_changed)
+        self._on_mode_changed(self.mode_box.currentIndex())
 
         controls.addLayout(self.settings_controls)
         controls.addLayout(self.action_controls)
@@ -887,6 +908,11 @@ class SelectionPage(QWidget):
         self.start_button.setEnabled(bool(selected))
         self._update_readiness()
 
+    def _on_mode_changed(self, index):
+        # 离线模式（data=True）下隐藏算法选择——离线不运行算法
+        offline = bool(self.mode_box.itemData(index))
+        self.algorithm_box.setVisible(not offline)
+
     def _update_readiness(self):
         if not self.selected_channels:
             self.readiness.setText("尚未就绪 · 请选择 EEG 电极")
@@ -912,6 +938,7 @@ class SelectionPage(QWidget):
             simulate=bool(self.source_mode.currentData()),
             offline=bool(self.mode_box.currentData()),
             start_recording=False,
+            algorithm_backend=str(self.algorithm_box.currentData() or DEFAULT_BACKEND),
         )
 
 
@@ -2709,6 +2736,10 @@ class ViewerPage(QWidget):
         self.current_reference_range = 1
         self.current_simulate = False
         self.offline_mode = False
+        # 启动页选择的在线识别算法；fbscca / scca / harmonic_power
+        # （2026-08-13 决策：用户可在启动页选；默认 scca 与仓库历史
+        # 一致，e2495a1 / c3a5eb3 / e5658bd commit 都是 scca）。
+        self.algorithm_backend = DEFAULT_BACKEND
         self.current_label_code = PARADIGM_LABEL_CODES["none"]
         self.current_prediction_text = "--"
         self.display_filter_settings = dict(DEFAULT_DISPLAY_FILTER_SETTINGS)
@@ -3041,7 +3072,7 @@ class ViewerPage(QWidget):
         self.root_layout.activate()
         self.updateGeometry()
 
-    def start(self, channels, mask_names, sampling_rate, reference_range, simulate, offline=False, start_recording=False):
+    def start(self, channels, mask_names, sampling_rate, reference_range, simulate, offline=False, start_recording=False, algorithm_backend=DEFAULT_BACKEND):
         self.stop(prompt_for_export=False)
         if self.acquisition_thread is not None:
             return False
@@ -3050,6 +3081,8 @@ class ViewerPage(QWidget):
         self.current_reference_range = float(reference_range)
         self.current_simulate = bool(simulate)
         self.offline_mode = bool(offline)
+        from ssvep_online_analyzer import validate_backend
+        self.algorithm_backend = validate_backend(str(algorithm_backend))
         self.sampling_rate_box.blockSignals(True)
         rate_index = self.sampling_rate_box.findData(int(sampling_rate))
         if rate_index < 0:
@@ -3600,6 +3633,7 @@ class ViewerPage(QWidget):
                 external_simulated=bool(self.current_simulate),
                 offline=self.offline_mode,
                 recording_controller=recording_controller,
+                backend=self.algorithm_backend,
             )
         except Exception as exc:
             # 构造失败（如刷新率实测异常）：恢复 viewer 分析，不留半开状态
