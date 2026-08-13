@@ -73,6 +73,36 @@ def test_selection_page_algorithm_box_hidden_in_offline_mode(app):
     page.close()
 
 
+def test_algorithm_box_selection_persists_across_mode_switch(app):
+    """Switching to offline and back must not reset the user's algorithm choice.
+
+    Regression guard for Spec 6 / S4: _on_mode_changed only toggles visibility,
+    it must not touch currentIndex."""
+    spy = StartSpy()
+    page = SelectionPage(spy)
+    page.show()
+    app.processEvents()
+
+    # Start with a non-default selection so we can detect a reset.
+    page.algorithm_box.setCurrentIndex(2)  # harmonic_power
+    app.processEvents()
+    original_index = page.algorithm_box.currentIndex()
+
+    # Switch to offline -> box hides, selection stays.
+    page.mode_box.setCurrentIndex(1)
+    app.processEvents()
+    assert not page.algorithm_box.isVisible()
+    assert page.algorithm_box.currentIndex() == original_index
+
+    # Switch back to online -> box shows, selection still the same.
+    page.mode_box.setCurrentIndex(0)
+    app.processEvents()
+    assert page.algorithm_box.isVisible()
+    assert page.algorithm_box.currentIndex() == original_index
+
+    page.close()
+
+
 def test_online_mode_starts_without_recording(app):
     spy = StartSpy()
     page = SelectionPage(spy)

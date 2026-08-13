@@ -909,7 +909,9 @@ class SelectionPage(QWidget):
         self._update_readiness()
 
     def _on_mode_changed(self, index):
-        # 离线模式（data=True）下隐藏算法选择——离线不运行算法
+        # 离线模式（data=True）下隐藏算法选择——离线不运行算法。
+        # 注意：这里只隐藏/显示，不重置 currentIndex；用户切回在线模式后，
+        # 算法选择应保持切离线前的状态（Spec 6 / S4 2026-08-13 决策）。
         offline = bool(self.mode_box.itemData(index))
         self.algorithm_box.setVisible(not offline)
 
