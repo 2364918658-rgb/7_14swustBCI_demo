@@ -353,14 +353,17 @@ def test_target_config_uses_integer_frequencies():
 # ---------------- 5. 离线采集模式 ----------------
 
 
-def test_offline_mode_forces_5s_stimulus_and_1s_rest(qapp):
+def test_offline_mode_uses_unified_2s_stimulus_and_1s_rest(qapp):
+    """Offline mode follows the unified online/offline trial duration contract
+    (stimulus_seconds=2.0, cue_seconds=2.0) decided on 2026-08-13."""
     window = _make_window(qapp, offline=True)
     assert window.offline is True
     assert window.analysis_enabled is False
-    assert window.stimulus_seconds == 5.0
+    assert window.stimulus_seconds == 2.0
+    assert window.cue_seconds == 2.0
     assert window.feedback_seconds == 1.0
     assert window.trial_order == "random"
-    assert window.stimulus_frames == int(round(5.0 * REFRESH_RATE))
+    assert window.stimulus_frames == int(round(2.0 * REFRESH_RATE))
     assert window.feedback_frames == int(round(1.0 * REFRESH_RATE))
 
 
