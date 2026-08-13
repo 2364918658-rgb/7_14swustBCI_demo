@@ -2262,7 +2262,7 @@ class IntegratedSSVEPParadigmWindow(QWidget):
     window_closed = pyqtSignal()
 
     rest_seconds = 4.0
-    cue_seconds = 1.0
+    cue_seconds = 2.0
     stimulus_seconds = 2.0
     feedback_seconds = 1.0
     interval_seconds = 0.8

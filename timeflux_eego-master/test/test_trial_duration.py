@@ -28,11 +28,27 @@ def test_integrated_ssvep_paradigm_flash_is_2_seconds():
     assert IntegratedSSVEPParadigmWindow.stimulus_seconds == 2.0
 
 
+def test_integrated_ssvep_paradigm_cue_is_2_seconds():
+    """The cue (visual prompt before the flash) is unified to 2 s,
+    matching Ch4ParadigmWindow so both paradigms have a 4 s
+    cue+stimulus core."""
+    from eego_online_viewer import IntegratedSSVEPParadigmWindow
+
+    assert IntegratedSSVEPParadigmWindow.cue_seconds == 2.0
+
+
 def test_ch4_paradigm_flash_default_is_2_seconds():
     from ssvep_ch4_paradigm import Ch4ParadigmWindow
 
     sig = inspect.signature(Ch4ParadigmWindow.__init__)
     assert sig.parameters["stimulus_seconds"].default == 2.0
+
+
+def test_ch4_paradigm_cue_default_is_2_seconds():
+    from ssvep_ch4_paradigm import Ch4ParadigmWindow
+
+    sig = inspect.signature(Ch4ParadigmWindow.__init__)
+    assert sig.parameters["cue_seconds"].default == 2.0
 
 
 def test_ch4_paradigm_offline_branch_uses_2_seconds():
