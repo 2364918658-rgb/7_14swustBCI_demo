@@ -1,0 +1,24 @@
+# 统一仓库文本文件换行符为 CRLF（Windows 开发环境）。
+# 对二进制数据 / 第三方资源不做强制。
+
+*.py        text eol=crlf
+*.md        text eol=crlf
+*.json      text eol=crlf
+*.toml      text eol=crlf
+*.yml       text eol=crlf
+*.yaml      text eol=crlf
+*.txt       text eol=crlf
+*.cfg       text eol=crlf
+*.ini       text eol=crlf
+
+# 显式标记常见二进制
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.pdf       binary
+*.zip       binary
+*.dll       binary
+*.so        binary
+*.pyd       binary
+*.pyc       binary

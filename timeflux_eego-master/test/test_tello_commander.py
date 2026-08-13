@@ -52,6 +52,22 @@ class FakeTelloServer:
         self.sock.close()
 
 
+class HeadlessPhysicalScreen:
+    """端到端离屏测试使用的确定性物理 DPI；不代表真实显示器。"""
+
+    def physicalDotsPerInchX(self):
+        return 100.0
+
+    def physicalDotsPerInchY(self):
+        return 100.0
+
+    def devicePixelRatio(self):
+        return 1.0
+
+    def name(self):
+        return "headless-test-screen"
+
+
 @pytest.fixture
 def fake_tello():
     server = FakeTelloServer()
@@ -157,6 +173,7 @@ def test_end_to_end_paradigm_to_tello_udp(fake_tello):
         trial_order="sequential",
         command_consumer=commander,
     )
+    window.apply_physical_target_layout(HeadlessPhysicalScreen())
     window.start()
     window.frame_timer.stop()
     window.data_timer.stop()

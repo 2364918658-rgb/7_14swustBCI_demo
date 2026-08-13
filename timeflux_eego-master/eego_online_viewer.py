@@ -69,13 +69,15 @@ from PyQt5.QtWidgets import (
 )
 
 from attention_estimator import SingleChannelAttentionEstimator
+from paradigm_labels import PARADIGM_LABEL_CODES, ssvep_target_label
+from ssvep_config import PARADIGM_FREQUENCIES, PARADIGM_SYMBOLS
 from eeglab_set_exporter import (
     EEGLAB_FDT_FILENAME,
     EEGLAB_SET_FILENAME,
     write_eeglab_samples,
     write_eeglab_set,
 )
-from ssvep_online_analyzer import OnlineSSVEPAnalyzer
+from ssvep_online_analyzer import DEFAULT_BACKEND, OnlineSSVEPAnalyzer, SUPPORTED_BACKENDS, validate_backend
 from eego_source import (
     CHANNELS_64,
     build_reference_mask_names,
@@ -109,21 +111,17 @@ CHANNEL_POSITIONS = {
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
 MI_CHANNELS = ["C3", "CZ", "C4"]
 
-PARADIGM_FREQUENCIES = np.array(
-    [8.0, 8.8889, 10.0, 10.9091, 12.0, 13.3333, 14.1176, 15.0],
-    dtype=np.float64,
-)
-PARADIGM_SYMBOLS = list("ABCDEFGH")
+# 辅助电极：不在 64 导 EEG 数据通道中，但在阻抗检测图中显示。
+# CPz 为参考电极，AFz 为地电极（帽上标识常写作 GND）。
+AUXILIARY_ELECTRODES = ["CPZ", "AFZ"]
+
+# PARADIGM_FREQUENCIES / PARADIGM_SYMBOLS come from ssvep_config
+# (single source of truth — also imported by ssvep_ch4_paradigm).
 
 # Virtual training-label channel. It is written alongside the EEG samples,
 # but does not consume a physical eego64 input channel.
 PARADIGM_LABEL_CHANNEL = "paradigm_label"
-PARADIGM_LABEL_CODES = {
-    "none": 0,
-    "ssvep_stimulus": 200,
-    "mi_left_imagery": 401,
-    "mi_right_imagery": 402,
-}
+# PARADIGM_LABEL_CODES comes from paradigm_labels.
 
 IMPEDANCE_GOOD_OHM = 10000.0
 IMPEDANCE_OPEN_OHM = 1000000.0
@@ -228,11 +226,19 @@ class ElectrodeMap(QWidget):
         self.setMinimumSize(720, 520)
         self.buttons = {}
         self.impedance_values = None
+        self.auxiliary_electrodes = set()
         for channel in CHANNELS_64:
             button = ElectrodeButton(channel, self)
             button.setToolTip(channel)
             button.toggled.connect(self.update)
             self.buttons[channel] = button
+        for aux in AUXILIARY_ELECTRODES:
+            button = ElectrodeButton(aux, self)
+            button.setCheckable(False)
+            button.setToolTip(f"{aux}（辅助电极，不参与 EEG 采集）")
+            button.setEnabled(False)
+            self.buttons[aux] = button
+            self.auxiliary_electrodes.add(aux)
         self._layout_buttons()
         self._update_button_styles()
 
@@ -248,7 +254,10 @@ class ElectrodeMap(QWidget):
         diameter = max(30, round(min(48 * scale, nearest_spacing * 0.92)))
         for channel, button in self.buttons.items():
             button.setFixedSize(diameter, diameter)
-            x_norm, y_norm = CHANNEL_POSITIONS[channel]
+            position = CHANNEL_POSITIONS.get(channel)
+            if position is None:
+                continue
+            x_norm, y_norm = position
             x = map_rect.left() + x_norm * map_rect.width() - button.width() / 2
             y = map_rect.top() + y_norm * map_rect.height() - button.height() / 2
             button.move(int(x), int(y))
@@ -327,6 +336,7 @@ class ElectrodeMap(QWidget):
 
     def _update_button_styles(self):
         for channel, button in self.buttons.items():
+            is_aux = channel in self.auxiliary_electrodes
             if self.impedance_values is not None:
                 bg, fg, border = self._impedance_colors(
                     self.impedance_values.get(channel)
@@ -342,6 +352,9 @@ class ElectrodeMap(QWidget):
                     bg = "#ffffff"
                     fg = "#263238"
                     border = "#98a2b3"
+            if is_aux:
+                border = "#7c3aed"
+                fg = "#4c1d95"
             button.set_colors(bg, fg, border)
 
     @staticmethod
@@ -375,7 +388,11 @@ class ElectrodeMap(QWidget):
         self.update()
 
     def selected_channels(self):
-        return [name for name in CHANNELS_64 if self.buttons[name].isChecked()]
+        return [
+            name
+            for name in CHANNELS_64
+            if self.buttons[name].isChecked()
+        ]
 
     def selected_mask_names(self):
         return build_reference_mask_names(self.selected_channels())
@@ -392,6 +409,7 @@ class ChannelSelectionDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         self.setWindowFlag(Qt.WindowMinimizeButtonHint, True)
+        self._viewer = parent  # 用于自动刷新时协调 ViewerPage 的采集线程
         self._impedance_thread = None
         self._impedance_worker = None
         self._dialog_scale = None
@@ -430,6 +448,15 @@ class ChannelSelectionDialog(QDialog):
         clear.clicked.connect(lambda: self.map.set_selected([]))
         self.impedance_button = QPushButton("检测阻抗")
         self.impedance_button.clicked.connect(self._start_impedance_check)
+        self.auto_refresh_checkbox = QCheckBox("每 5 秒自动刷新")
+        self.auto_refresh_checkbox.setToolTip(
+            "开启后阻抗检测窗口保持打开并每 5 秒自动重测一次；"
+            "自动刷新期间 EEG 采集保持暂停"
+        )
+        self.auto_refresh_checkbox.toggled.connect(self._on_auto_refresh_toggled)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(5000)
+        self._refresh_timer.timeout.connect(self._auto_refresh_tick)
         self.fullscreen_button = QPushButton("全屏")
         self.fullscreen_button.clicked.connect(self._toggle_fullscreen)
         shortcuts.addWidget(select_visual)
@@ -437,6 +464,7 @@ class ChannelSelectionDialog(QDialog):
         shortcuts.addWidget(select_all)
         shortcuts.addWidget(clear)
         shortcuts.addWidget(self.impedance_button)
+        shortcuts.addWidget(self.auto_refresh_checkbox)
         shortcuts.addWidget(self.fullscreen_button)
         shortcuts.addStretch(1)
         root.addLayout(shortcuts)
@@ -546,12 +574,16 @@ class ChannelSelectionDialog(QDialog):
         if self._impedance_thread is not None:
             QMessageBox.information(self, "阻抗检测中", "请等待阻抗检测完成。")
             return
+        self._refresh_timer.stop()
+        self.auto_refresh_checkbox.setChecked(False)
         super().accept()
 
     def reject(self):
         if self._impedance_thread is not None:
             QMessageBox.information(self, "阻抗检测中", "请等待阻抗检测完成。")
             return
+        self._refresh_timer.stop()
+        self.auto_refresh_checkbox.setChecked(False)
         super().reject()
 
     def _start_impedance_check(self):
@@ -631,6 +663,27 @@ class ChannelSelectionDialog(QDialog):
         self.impedance_button.setEnabled(True)
         self._impedance_worker = None
         self._impedance_thread = None
+        # 自动刷新期间 EEG 采集被暂停；阻抗完成后尝试恢复采集线程。
+        if self._viewer is not None:
+            self._viewer._resume_acquisition_after_impedance()
+        if self.auto_refresh_checkbox.isChecked() and self._refresh_timer is not None:
+            self._refresh_timer.start()
+
+    def _on_auto_refresh_toggled(self, checked):
+        if checked:
+            self._auto_refresh_tick()
+        elif self._refresh_timer is not None:
+            self._refresh_timer.stop()
+
+    def _auto_refresh_tick(self):
+        if not self.auto_refresh_checkbox.isChecked():
+            return
+        if self._impedance_thread is not None:
+            return
+        # 自动刷新期间暂停 EEG 采集，避免独占式阻抗流与 EEG 采集互相干扰。
+        if self._viewer is not None:
+            self._viewer._pause_acquisition_for_impedance()
+        self._start_impedance_check()
 
     def _update_summary(self):
         selected = self.map.selected_channels()
@@ -744,7 +797,35 @@ class SelectionPage(QWidget):
             lambda _index: self._update_readiness()
         )
 
-        self.start_button = QPushButton("开始实时显示")
+        mode_label = QLabel("运行模式")
+        self.mode_box = QComboBox()
+        self.mode_box.addItem("在线识别", False)
+        self.mode_box.addItem("离线采集", True)
+        self.mode_box.setFixedWidth(180)
+        self.mode_box.setToolTip(
+            "在线识别：采集+记录+实时算法反馈；"
+            "离线采集：只采集记录与范式标签，不运行算法"
+        )
+        self.mode_box.currentIndexChanged.connect(
+            lambda _index: self._update_readiness()
+        )
+
+        # 在线识别算法选择（2026-08-13 决策：用户可自选；默认 scca
+        # 保持仓库历史默认值，e2495a1 / c3a5eb3 / e5658bd commit 都是 scca）
+        # 离线模式下隐藏——离线不运行算法，选项无意义
+        algo_label = QLabel("识别算法")
+        self.algorithm_box = QComboBox()
+        self.algorithm_box.addItem("SCCA（标准 CCA）", "scca")
+        self.algorithm_box.addItem("FBSCCA（滤波器组 CCA）", "fbscca")
+        self.algorithm_box.addItem("HARMONIC_POWER（谐波功率）", "harmonic_power")
+        self.algorithm_box.setFixedWidth(180)
+        self.algorithm_box.setToolTip(
+            "在线识别时使用的 SSVEP 识别算法；"
+            "默认 SCCA 与仓库历史一致；FBSCCA 对谐波更鲁棒；"
+            "HARMONIC_POWER 是无 MetaBCI 时的回退方案"
+        )
+
+        self.start_button = QPushButton("开始")
         self.start_button.setMinimumHeight(40)
         self.start_button.clicked.connect(self._start)
 
@@ -755,8 +836,16 @@ class SelectionPage(QWidget):
         self.settings_controls.addStretch(1)
         self.action_controls.addWidget(source_label)
         self.action_controls.addWidget(self.source_mode)
+        self.action_controls.addWidget(mode_label)
+        self.action_controls.addWidget(self.mode_box)
+        self.action_controls.addWidget(algo_label)
+        self.action_controls.addWidget(self.algorithm_box)
         self.action_controls.addStretch(1)
         self.action_controls.addWidget(self.start_button)
+
+        # 离线模式下隐藏算法选择（离线不运行算法）
+        self.mode_box.currentIndexChanged.connect(self._on_mode_changed)
+        self._on_mode_changed(self.mode_box.currentIndex())
 
         controls.addLayout(self.settings_controls)
         controls.addLayout(self.action_controls)
@@ -819,6 +908,13 @@ class SelectionPage(QWidget):
         self.start_button.setEnabled(bool(selected))
         self._update_readiness()
 
+    def _on_mode_changed(self, index):
+        # 离线模式（data=True）下隐藏算法选择——离线不运行算法。
+        # 注意：这里只隐藏/显示，不重置 currentIndex；用户切回在线模式后，
+        # 算法选择应保持切离线前的状态（Spec 6 / S4 2026-08-13 决策）。
+        offline = bool(self.mode_box.itemData(index))
+        self.algorithm_box.setVisible(not offline)
+
     def _update_readiness(self):
         if not self.selected_channels:
             self.readiness.setText("尚未就绪 · 请选择 EEG 电极")
@@ -842,6 +938,9 @@ class SelectionPage(QWidget):
             sampling_rate=self.srate.value(),
             reference_range=float(self.range_box.currentData()),
             simulate=bool(self.source_mode.currentData()),
+            offline=bool(self.mode_box.currentData()),
+            start_recording=False,
+            algorithm_backend=str(self.algorithm_box.currentData() or DEFAULT_BACKEND),
         )
 
 
@@ -2192,8 +2291,8 @@ class IntegratedSSVEPParadigmWindow(QWidget):
     window_closed = pyqtSignal()
 
     rest_seconds = 4.0
-    cue_seconds = 1.0
-    stimulus_seconds = 4.0
+    cue_seconds = 2.0
+    stimulus_seconds = 2.0
     feedback_seconds = 1.0
     interval_seconds = 0.8
     analysis_start_seconds = 2.0
@@ -2566,6 +2665,31 @@ class MotorImageryParadigmWindow(QWidget):
         event.accept()
 
 
+class ParadigmRecordingController:
+    """宿主模式下把范式窗口的记录按钮接到 ViewerPage 的 EEGRecorder。"""
+
+    def __init__(self, viewer_page):
+        self._viewer = viewer_page
+
+    def is_recording(self):
+        return self._viewer.recorder is not None
+
+    def start_recording(self):
+        if not self.is_recording():
+            self._viewer._start_recording()
+        self._sync_button()
+
+    def stop_recording(self):
+        if self.is_recording():
+            self._viewer._stop_recording(notify=True, choose_destination=True)
+        self._sync_button()
+
+    def _sync_button(self):
+        window = self._viewer.paradigm_window
+        if window is not None:
+            window.update_recording_state(self.is_recording())
+
+
 class ViewerPage(QWidget):
     stop_acquisition = pyqtSignal()
 
@@ -2586,6 +2710,14 @@ class ViewerPage(QWidget):
         self.is_paused = False
         self.acquisition_thread = None
         self.acquisition_worker = None
+        # 自动刷新阻抗期间需要先停后启采集线程；以下字段记录启动参数以便恢复。
+        self._acquisition_simulate = False
+        self._acquisition_channels = None
+        self._acquisition_sampling_rate = 0
+        self._acquisition_mask_names = None
+        self._acquisition_reference_range = 0.0
+        self._acquisition_status_text = ""
+        self._acquisition_paused_for_impedance = False
         self.pending_data = deque()
         self.pending_samples = 0
         self.max_pending_samples = 0
@@ -2605,6 +2737,11 @@ class ViewerPage(QWidget):
         self.current_mask_names = None
         self.current_reference_range = 1
         self.current_simulate = False
+        self.offline_mode = False
+        # 启动页选择的在线识别算法；fbscca / scca / harmonic_power
+        # （2026-08-13 决策：用户可在启动页选；默认 scca 与仓库历史
+        # 一致，e2495a1 / c3a5eb3 / e5658bd commit 都是 scca）。
+        self.algorithm_backend = DEFAULT_BACKEND
         self.current_label_code = PARADIGM_LABEL_CODES["none"]
         self.current_prediction_text = "--"
         self.display_filter_settings = dict(DEFAULT_DISPLAY_FILTER_SETTINGS)
@@ -2937,7 +3074,7 @@ class ViewerPage(QWidget):
         self.root_layout.activate()
         self.updateGeometry()
 
-    def start(self, channels, mask_names, sampling_rate, reference_range, simulate):
+    def start(self, channels, mask_names, sampling_rate, reference_range, simulate, offline=False, start_recording=False, algorithm_backend=DEFAULT_BACKEND):
         self.stop(prompt_for_export=False)
         if self.acquisition_thread is not None:
             return False
@@ -2945,6 +3082,9 @@ class ViewerPage(QWidget):
         self.current_mask_names = list(mask_names) if mask_names is not None else None
         self.current_reference_range = float(reference_range)
         self.current_simulate = bool(simulate)
+        self.offline_mode = bool(offline)
+        from ssvep_online_analyzer import validate_backend
+        self.algorithm_backend = validate_backend(str(algorithm_backend))
         self.sampling_rate_box.blockSignals(True)
         rate_index = self.sampling_rate_box.findData(int(sampling_rate))
         if rate_index < 0:
@@ -2974,8 +3114,15 @@ class ViewerPage(QWidget):
         self.quality_label.setText("信号质量: 检测中")
         self.quality_label.setStyleSheet("color:#667085;")
         self._configure_attention(channels, sampling_rate)
-        if not self._configure_ssvep(channels, sampling_rate):
-            return False
+        if self.offline_mode:
+            self.ssvep_analyzer = None
+            self.ssvep_channel_indices = []
+            self.ssvep_label.setText("SSVEP: 离线")
+            self.prediction_value.setVisible(False)
+        else:
+            self.prediction_value.setVisible(True)
+            if not self._configure_ssvep(channels, sampling_rate):
+                return False
         self._start_analysis_worker()
 
         self.pending_data.clear()
@@ -2994,31 +3141,39 @@ class ViewerPage(QWidget):
             "reference_range_v": float(reference_range),
             "selected_channel_count": len(channels),
         }
-        if simulate:
-            source_type = SimulatedSource
-            source_args = (channels, sampling_rate)
-            status_text = f"模拟数据 | {sampling_rate} Hz | {len(channels)} 通道"
-            initial_status = status_text
-        else:
-            # eego SDK（COM/RPC）必须在主线程完成初始化：在 worker 线程里
-            # 首次加载 eego.glue/DLL 会触发 access violation（0x8001010d）
-            # 导致进程直接退出。这里在主线程建好数据源，worker 线程只读数据。
-            try:
-                prebuilt_source = EegoSource(
-                    channels, mask_names, sampling_rate, reference_range
-                )
-            except Exception as exc:
-                QMessageBox.critical(self, "eego 连接失败", str(exc))
-                return False
-            source_type = lambda: prebuilt_source  # noqa: E731
-            source_args = ()
-            status_text = f"eego 在线采集 | {sampling_rate} Hz | {len(channels)} 通道"
-            initial_status = f"eego 已连接 | {sampling_rate} Hz | {len(channels)} 通道"
+        # 保存采集启动参数，自动刷新阻抗暂停后用这些字段恢复采集。
+        self._acquisition_simulate = bool(simulate)
+        self._acquisition_channels = list(channels)
+        self._acquisition_sampling_rate = int(sampling_rate)
+        self._acquisition_mask_names = (
+            list(mask_names) if mask_names is not None else None
+        )
+        self._acquisition_reference_range = float(reference_range)
+        self._acquisition_paused_for_impedance = False
+        result = self._build_acquisition_source(
+            simulate, channels, sampling_rate, mask_names, reference_range
+        )
+        if result is None:
+            return False
+        source_type, source_args, status_text, initial_status = result
 
         self.status.setText(initial_status)
         self._start_acquisition(source_type, source_args, status_text)
         self.timer.start()
+        self._apply_offline_ui()
+        if start_recording:
+            self._start_recording()
         return True
+
+    def _apply_offline_ui(self):
+        offline = getattr(self, "offline_mode", False)
+        self.prediction_value.setVisible(not offline)
+        self.ssvep_label.setText("SSVEP: 离线" if offline else "SSVEP: --")
+        self.paradigm_button.setToolTip(
+            "离线采集模式启动范式时不运行识别算法，仅记录标签"
+            if offline
+            else "使用当前采集连接启动第4章采样正弦编码范式（8 目标闭环）"
+        )
 
     def stop(self, prompt_for_export=True):
         self.timer.stop()
@@ -3043,6 +3198,7 @@ class ViewerPage(QWidget):
         self.ssvep_stimulus_active = True
         self.paradigm_mode = False
         self.mi_mode = False
+        self.offline_mode = False
         self.is_paused = False
         self.attention_label.setText("专注度: --")
         self.attention_bar.setValue(0)
@@ -3209,6 +3365,75 @@ class ViewerPage(QWidget):
         self.acquisition_thread = None
         self.acquisition_worker = None
 
+    def _build_acquisition_source(
+        self, simulate, channels, sampling_rate, mask_names, reference_range
+    ):
+        """构造 (source_type, source_args, status_text, initial_status)；失败返回 None。
+
+        自动刷新阻抗期间采集被暂停，恢复采集时复用同样的 source 构造路径。
+        """
+        if simulate:
+            source_type = SimulatedSource
+            source_args = (channels, sampling_rate)
+            status_text = f"模拟数据 | {sampling_rate} Hz | {len(channels)} 通道"
+            return source_type, source_args, status_text, status_text
+        # eego SDK（COM/RPC）必须在主线程完成初始化：在 worker 线程里
+        # 首次加载 eego.glue/DLL 会触发 access violation（0x8001010d）
+        # 导致进程直接退出。这里在主线程建好数据源，worker 线程只读数据。
+        try:
+            prebuilt_source = EegoSource(
+                channels, mask_names, sampling_rate, reference_range
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "eego 连接失败", str(exc))
+            return None
+        source_type = lambda: prebuilt_source  # noqa: E731
+        source_args = ()
+        status_text = f"eego 在线采集 | {sampling_rate} Hz | {len(channels)} 通道"
+        initial_status = f"eego 已连接 | {sampling_rate} Hz | {len(channels)} 通道"
+        return source_type, source_args, status_text, initial_status
+
+    def _pause_acquisition_for_impedance(self):
+        """自动刷新阻抗前暂停 EEG 采集线程，避免独占式阻抗流与采集互相干扰。
+
+        幂等：已经暂停或无采集线程时直接返回。
+        """
+        if self._acquisition_paused_for_impedance:
+            return
+        if self.acquisition_thread is None:
+            return
+        self._acquisition_paused_for_impedance = True
+        self._stop_acquisition()
+
+    def _resume_acquisition_after_impedance(self):
+        """阻抗结束后恢复采集线程。
+
+        仅在采集被本方法暂停过时才恢复；用户主动停止的采集不会被重启。
+        """
+        if not self._acquisition_paused_for_impedance:
+            return
+        if self.acquisition_thread is not None:
+            self._acquisition_paused_for_impedance = False
+            return
+        if self._acquisition_channels is None:
+            self._acquisition_paused_for_impedance = False
+            return
+        result = self._build_acquisition_source(
+            self._acquisition_simulate,
+            self._acquisition_channels,
+            self._acquisition_sampling_rate,
+            self._acquisition_mask_names,
+            self._acquisition_reference_range,
+        )
+        if result is None:
+            self._acquisition_paused_for_impedance = False
+            self.status.setText("采集恢复失败：无法重建数据源")
+            return
+        source_type, source_args, status_text, initial_status = result
+        self.status.setText(initial_status)
+        self._start_acquisition(source_type, source_args, status_text)
+        self._acquisition_paused_for_impedance = False
+
     def _queue_data(self, data):
         data = np.asarray(data, dtype=np.float64)
         if data.ndim != 2 or data.shape[0] == 0:
@@ -3264,6 +3489,11 @@ class ViewerPage(QWidget):
         self.recording_label.setText("记录中")
         self.recording_label.setStyleSheet("color:#b42318;")
         self.recording_label.setToolTip("记录将在停止后选择保存位置")
+        self._sync_paradigm_record_button()
+
+    def _sync_paradigm_record_button(self):
+        if self.paradigm_window is not None:
+            self.paradigm_window.update_recording_state(self.recorder is not None)
 
     def _record_data(self, data):
         recorder = self.recorder
@@ -3288,11 +3518,13 @@ class ViewerPage(QWidget):
             self.recording_label.setToolTip(summary["error"])
             if notify:
                 QMessageBox.critical(self, "记录失败", summary["error"])
+            self._sync_paradigm_record_button()
             return
 
         self.pending_export = summary
         if choose_destination:
             self._export_pending_recording(notify=notify)
+            self._sync_paradigm_record_button()
             return
 
         saved_text = f"记录完成，待导出 {summary['samples_written']} 个样本"
@@ -3302,6 +3534,7 @@ class ViewerPage(QWidget):
         self.recording_label.setStyleSheet("color:#b54708;")
         self.recording_label.setToolTip(str(summary["directory"]))
         self.record_button.setText("导出")
+        self._sync_paradigm_record_button()
 
     def _export_pending_recording(self, notify=False):
         if self.pending_export is None:
@@ -3392,12 +3625,17 @@ class ViewerPage(QWidget):
         )
         self.acquisition_worker.data_ready.connect(tap.push)
 
+        recording_controller = ParadigmRecordingController(self)
+
         try:
             window = Ch4ParadigmWindow(
                 sampling_rate=int(self.canvas.sampling_rate),
                 reference_range=int(self.current_reference_range),
                 external_source=tap,
                 external_simulated=bool(self.current_simulate),
+                offline=self.offline_mode,
+                recording_controller=recording_controller,
+                backend=self.algorithm_backend,
             )
         except Exception as exc:
             # 构造失败（如刷新率实测异常）：恢复 viewer 分析，不留半开状态
@@ -3409,6 +3647,8 @@ class ViewerPage(QWidget):
                 self._start_analysis_worker()
             QMessageBox.critical(self, "无法启动范式", str(exc))
             return
+
+        recording_controller._sync_button()
 
         self.paradigm_tap = tap
         window.event_occurred.connect(self._record_paradigm_event)
