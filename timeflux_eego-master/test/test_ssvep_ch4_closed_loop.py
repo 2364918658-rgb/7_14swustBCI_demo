@@ -2,8 +2,8 @@
 """采样正弦范式闭环验收测试（工单 ch4-04 关键验收项）。
 
 用 SimulatedSource 无头（QT_QPA_PLATFORM=offscreen）跑完整在线闭环：
-8 个目标各做一次 trial（顺序模式），刺激界面亮度由采样正弦生成器逐帧
-驱动，SCCA 分析器在 trial 结束用窗尾数据判定，统计识别正确率。
+6 个目标各做一次 trial（顺序模式），刺激界面亮度由采样正弦生成器逐帧
+驱动，SCCA 分析器在刺激末段生成多次滑窗结果并进行多数投票，统计识别正确率。
 
 验收标准：8 目标闭环识别正确率 > 95%。
 
@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 from ssvep_ch4_paradigm import Ch4ParadigmWindow  # noqa: E402
 
-N_TARGETS = 8
+N_TARGETS = 6
 # 8 trial x 2.8 s + 启动开销，留出充足余量
 DEADLINE_SECONDS = 120.0
 
@@ -82,12 +82,12 @@ def test_closed_loop_simulated_source_accuracy():
 
     window.close()
 
-    # 必须跑满 8 个 trial（每个目标一次）
+    # 必须跑满 6 个 trial（每个目标一次）
     assert len(trial_records) == N_TARGETS, (
         f"超时或中断：只完成 {len(trial_records)}/{N_TARGETS} 个 trial"
     )
     assert {r["target"] for r in trial_records} == set(range(1, N_TARGETS + 1))
-    # 每个 trial 都必须给出有效判定（窗尾判定，不允许 no valid result）
+    # 每个 trial 都必须给出有效投票结果（不允许 no valid result）
     assert all(r["predicted"] is not None for r in trial_records)
 
     correct = sum(1 for r in trial_records if r["correct"])

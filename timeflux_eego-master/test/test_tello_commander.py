@@ -80,7 +80,7 @@ def test_command_map():
     assert TELLO_COMMAND_MAP["A"] == "takeoff"
     assert TELLO_COMMAND_MAP["B"] == "land"
     assert TELLO_COMMAND_MAP["C"] == "forward 50"
-    assert TELLO_COMMAND_MAP["H"] == "down 30"
+    assert TELLO_COMMAND_MAP["F"] == "right 50"
 
 
 def test_enter_sdk_mode_and_send_symbol(fake_tello):
@@ -96,24 +96,24 @@ def test_enter_sdk_mode_and_send_symbol(fake_tello):
 def test_sdk_handshake_is_one_shot(fake_tello):
     """多次 send_symbol 不应重复发 'command'。"""
     commander = TelloCommander(address=fake_tello.address, timeout=2.0)
-    for symbol in "ABCDEFGH":
+    for symbol in "ABCDEF":
         commander.send_symbol(symbol)
     commander.close()
 
     command_count = fake_tello.received.count("command")
     assert command_count == 1
-    assert len(fake_tello.received) == 1 + 8  # 1 握手 + 8 控制指令
+    assert len(fake_tello.received) == 1 + 6  # 1 握手 + 6 控制指令
 
 
 def test_on_trial_result_sends_predicted_symbol(fake_tello):
     commander = TelloCommander(address=fake_tello.address, timeout=2.0)
     commander.on_trial_result(
-        {"trial": 1, "target": 2, "predicted": "G", "correct": True}
+        {"trial": 1, "target": 2, "predicted": "F", "correct": True}
     )
     commander.close()
 
     assert "command" in fake_tello.received
-    assert "up 30" in fake_tello.received
+    assert "right 50" in fake_tello.received
 
 
 def test_on_trial_result_integer_label_mapping(fake_tello):

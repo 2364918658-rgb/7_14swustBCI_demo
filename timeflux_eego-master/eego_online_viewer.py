@@ -1272,6 +1272,12 @@ class ParadigmDataTap:
             return chunks[0]
         return np.concatenate(chunks, axis=0)
 
+    def discard_pending(self):
+        """丢弃尚未读取的数据，用于在刺激开始时清除 cue 段样本。"""
+        with self._lock:
+            self.pending.clear()
+            self.pending_samples = 0
+
 
 class SignalQualityMonitor:
     def __init__(self, channels, sampling_rate):
@@ -2070,7 +2076,9 @@ class EEGRecorder:
                     "type": "integer_event_label",
                     "codes": {
                         "0": "rest_or_non_training_phase",
-                        "201-208": "SSVEP stimulus target 1-8",
+                        f"{PARADIGM_LABEL_CODES['ssvep_stimulus'] + 1}-"
+                        f"{PARADIGM_LABEL_CODES['ssvep_stimulus'] + len(PARADIGM_FREQUENCIES)}":
+                            f"SSVEP stimulus target 1-{len(PARADIGM_FREQUENCIES)}",
                         "401": "motor imagery left hand",
                         "402": "motor imagery right hand",
                     },
@@ -2351,7 +2359,7 @@ class IntegratedSSVEPParadigmWindow(QWidget):
         for index, frequency in enumerate(self.frequencies):
             target = ParadigmTarget(PARADIGM_SYMBOLS[index], frequency)
             self.targets.append(target)
-            grid.addWidget(target, index // 4, index % 4)
+            grid.addWidget(target, index // 3, index % 3)
         root.addLayout(grid, 1)
 
     def start_experiment(self):

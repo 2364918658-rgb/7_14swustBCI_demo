@@ -9,12 +9,13 @@ constants inline in either place.
 Reference: AGENTS.md §5 (录制与导出格式 — 标签编码) and CONTEXT.md
 (paradigm_label 术语).
 """
+from ssvep_config import PARADIGM_FREQUENCIES
 
 # Rest / non-stimulation phase.
 PARADIGM_LABEL_NONE = 0
 
 # SSVEP stimulus targets are encoded as SSVEP_LABEL_BASE + target_index,
-# where target_index is 1..8 — giving the canonical 201..208 range.
+# where target_index covers the configured SSVEP targets.
 SSVEP_LABEL_BASE = 200
 
 # Left / right motor imagery labels.
@@ -30,7 +31,7 @@ PARADIGM_LABEL_CODES = {
 
 
 def ssvep_target_label(target_index):
-    """Encode an SSVEP target index (1..8) as its paradigm_label value (201..208)."""
-    if 1 <= int(target_index) <= 8:
+    """Encode a configured SSVEP target index as its paradigm_label value."""
+    if 1 <= int(target_index) <= len(PARADIGM_FREQUENCIES):
         return SSVEP_LABEL_BASE + int(target_index)
     return PARADIGM_LABEL_NONE

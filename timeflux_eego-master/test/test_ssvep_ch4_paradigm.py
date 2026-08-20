@@ -3,7 +3,8 @@
 
 覆盖内容：
 1. 刷新率实测/校验逻辑：异常值明确报错，不静默假设 60 Hz；
-2. 帧序号推进：刺激段首帧 n=0，逐帧 +1，亮度与工单 01 生成器完全一致；
+2. 帧序号推进：刺激段首帧 n=0，随后按真实经过时间校正，亮度与工单 01
+   生成器完全一致；
 3. 时序状态机：cue → stimulus → feedback → cue 按真实墙钟切换，
    启动后 time.sleep 真实时长后断言。状态机推进由 time.perf_counter()
    驱动（commit 0f4d398），不依赖刷新率与帧数。
@@ -13,6 +14,7 @@
         .venv/bin/python -m pytest timeflux_eego-master/test/test_ssvep_ch4_paradigm.py
 """
 import os
+import threading
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -31,6 +33,7 @@ if str(MODULE_DIR) not in sys.path:
 from PyQt5.QtWidgets import QApplication, QFrame  # noqa: E402
 
 from PyQt5.QtCore import QRect, Qt as QtCore  # noqa: E402
+from PyQt5.QtTest import QSignalSpy  # noqa: E402
 
 from ssvep_ch4_paradigm import (  # noqa: E402
     CH4_FREQUENCIES,
@@ -39,6 +42,7 @@ from ssvep_ch4_paradigm import (  # noqa: E402
     Ch4TargetCell,
     COMPARISON_HISTORY_COLUMNS,
     SimulatedSource,
+    ParadigmAnalysisWorker,
     TARGET_BLOCK_SIZE_CM,
     TARGET_GRID_SPACING_CM,
     TARGET_SYMBOLS,
@@ -174,8 +178,14 @@ def test_comparison_panel_keeps_configured_history_count(qapp):
     window.current_target = 1
     window._set_comparison(waiting=True)
 
-    assert window.target_history_labels[0].text() == "D"
-    assert window.target_history_labels[-2].text() == "F"
+    retained_targets = [
+        TARGET_SYMBOLS[target - 1]
+        for target, _prediction in window._comparison_history[
+            -COMPARISON_HISTORY_COLUMNS:
+        ]
+    ]
+    assert window.target_history_labels[0].text() == retained_targets[0]
+    assert window.target_history_labels[-2].text() == retained_targets[-1]
 
 
 def test_physical_length_conversion_uses_screen_density_and_device_ratio():
@@ -276,7 +286,7 @@ def test_cue_marks_only_current_block_and_keeps_symbols_fixed(qapp):
 
     assert window.current_target == 1
     assert [target.is_cued for target in window.targets] == [
-        True, False, False, False, False, False, False, False,
+        True, False, False, False, False, False,
     ]
     assert [cell.symbol_label.text() for cell in window.target_cells] == original_symbols
 
@@ -357,11 +367,124 @@ def test_state_machine_durations_and_trial_count(qapp):
 
 
 def test_stimulus_seconds_switchable_to_3s(qapp):
-    window = _make_window(qapp, stimulus_seconds=3.0)
+    window = _make_window(
+        qapp, stimulus_seconds=3.0, backend="harmonic_power"
+    )
     _start_paused(window)
-    # 3 s @60 Hz -> 180 帧；识别窗长与刺激时长联动
+    # 3 s @60 Hz -> 180 帧；识别窗保持 1.5 s，以便产生多次滑窗结果。
     assert window.stimulus_frames == 180
-    assert window.analyzer.window_seconds == pytest.approx(3.0)
+    assert window.analyzer.window_seconds == pytest.approx(1.5)
+    window.stop()
+
+
+def test_frame_timer_is_precise_and_frame_index_tracks_elapsed_time(qapp):
+    window = _make_window(qapp)
+    assert window.frame_timer.timerType() == QtCore.TimerType.PreciseTimer
+
+    window.started = True
+    window.phase = "stimulus"
+    window._phase_started_at = time.perf_counter() - 0.5
+    window._on_frame()
+
+    # 60 Hz 下经过约 0.5 s 应直接定位到约第 30 帧，而不是只加一次。
+    assert 28 <= window.frame_n <= 32
+    window.stop()
+
+
+def test_trial_result_uses_majority_vote(qapp):
+    from ssvep_online_analyzer import SSVEPResult
+
+    window = _make_window(qapp)
+    window.current_target = 2
+    window._trial_results = [
+        SSVEPResult(2, 9.0, 0.20, np.array([0.2]), True),
+        SSVEPResult(2, 9.0, 0.15, np.array([0.15]), True),
+        SSVEPResult(3, 10.0, 0.90, np.array([0.9]), True),
+    ]
+
+    window._finish_trial()
+
+    assert window.total_trials == 1
+    assert window.correct_trials == 1
+    assert window._completed_comparison == (2, 2)
+    window.stop()
+
+
+def test_analysis_worker_runs_update_outside_gui_thread(qapp):
+    class FakeAnalyzer:
+        def __init__(self):
+            self.reset_thread_id = None
+            self.update_thread_id = None
+
+        def reset(self):
+            self.reset_thread_id = threading.get_ident()
+
+        def update(self, data):
+            self.update_thread_id = threading.get_ident()
+            return {"samples": int(data.shape[0])}
+
+    analyzer = FakeAnalyzer()
+    worker = ParadigmAnalysisWorker(analyzer)
+    spy = QSignalSpy(worker.signals.result_ready)
+    drained_spy = QSignalSpy(worker.signals.drained)
+    generation = worker.reset()
+    worker.submit(np.ones((32, 6), dtype=np.float64))
+    worker.finalize(generation)
+
+    assert _wait_until(
+        qapp, lambda: len(spy) == 1 and len(drained_spy) == 1, timeout=2.0
+    )
+    assert spy[0][0] == generation
+    assert spy[0][1] == {"samples": 32}
+    assert drained_spy[0][0] == generation
+    assert analyzer.reset_thread_id == analyzer.update_thread_id
+    assert analyzer.update_thread_id != threading.get_ident()
+    worker.stop()
+
+
+def test_analysis_wait_accepts_late_result_before_trial_finish(qapp):
+    from ssvep_online_analyzer import SSVEPResult
+
+    class FinalChunkSource:
+        def read(self):
+            return np.ones((25, 9), dtype=np.float64)
+
+    class FakeWorker:
+        def __init__(self):
+            self.submitted = []
+            self.finalized = []
+
+        def submit(self, data):
+            self.submitted.append(np.asarray(data))
+
+        def finalize(self, generation):
+            self.finalized.append(generation)
+
+    window = _make_window(qapp)
+    worker = FakeWorker()
+    window.started = True
+    window.phase = "stimulus"
+    window.current_target = 1
+    window.source = FinalChunkSource()
+    window.analysis_worker = worker
+    window._analysis_generation = 7
+
+    window._begin_analysis_wait()
+
+    assert window.phase == "analysis_wait"
+    assert window.total_trials == 0
+    assert len(worker.submitted) == 1
+    assert worker.finalized == [7]
+
+    result = SSVEPResult(1, 8.0, 0.9, np.array([0.9]), True)
+    window._accept_analysis_result(7, result)
+    window._analysis_drained(7)
+
+    assert window.phase == "feedback"
+    assert window.total_trials == 1
+    assert window.correct_trials == 1
+    assert window._completed_comparison == (1, 1)
+    window.analysis_worker = None
     window.stop()
 
 
@@ -389,12 +512,12 @@ def test_simulated_source_shapes_and_continuity():
 
 
 def test_target_config_uses_integer_frequencies():
-    # 8 目标：8~15 Hz、1 Hz 间隔，符号 A~H
-    assert len(CH4_FREQUENCIES) == 8
+    # 6 目标：8~18 Hz、2 Hz 间隔，符号 A~F
+    assert len(CH4_FREQUENCIES) == 6
     assert CH4_FREQUENCIES[0] == pytest.approx(8.0)
-    assert CH4_FREQUENCIES[-1] == pytest.approx(15.0)
-    assert np.allclose(np.diff(CH4_FREQUENCIES), 1.0)
-    assert TARGET_SYMBOLS == list("ABCDEFGH")
+    assert CH4_FREQUENCIES[-1] == pytest.approx(18.0)
+    assert np.allclose(np.diff(CH4_FREQUENCIES), 2.0)
+    assert TARGET_SYMBOLS == list("ABCDEF")
 
 
 # ---------------- 5. 离线采集模式 ----------------
@@ -510,7 +633,7 @@ def test_fullscreen_button_toggles_and_keeps_top_bar_visible(qapp):
 
 
 def test_target_grid_has_breathing_room(qapp):
-    """2x4 网格居中，并按当前屏幕换算固定物理尺寸与间距。"""
+    """2x3 网格居中，并按当前屏幕换算固定物理尺寸与间距。"""
     class FakeScreen:
         def physicalDotsPerInchX(self):
             return 100.0
@@ -530,7 +653,7 @@ def test_target_grid_has_breathing_room(qapp):
     assert window.target_grid.alignment() & QtCore.AlignmentFlag.AlignCenter
     assert window.target_grid.horizontalSpacing() == 98
     assert window.target_grid.verticalSpacing() == 98
-    assert len(window.target_cells) == 8
+    assert len(window.target_cells) == 6
     assert all(target.width() == 197 for target in window.targets)
     assert all(target.height() == 197 for target in window.targets)
     assert all(
@@ -544,11 +667,9 @@ def test_target_grid_has_breathing_room(qapp):
         (0, 0),
         (0, 1),
         (0, 2),
-        (0, 3),
         (1, 0),
         (1, 1),
         (1, 2),
-        (1, 3),
     ]
 
 

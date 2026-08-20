@@ -2,7 +2,7 @@
 """Tello 无人机指令消费者。
 
 通过 WiFi UDP 192.168.10.1:8889 与 Tello 原生 SDK 通信。本模块被 SSVEP
-范式作为"指令消费者"挂入：每个 trial 的识别结果符号 A~H 映射为一条一次性
+范式作为"指令消费者"挂入：每个 trial 的识别结果符号 A~F 映射为一条一次性
 控制指令，识别即触发，失败静默降级不炸范式。
 
 指令映射（与 Grill 决策表一致）：
@@ -12,22 +12,18 @@
     D = back 50       后退 50 cm
     E = left 50       左移 50 cm
     F = right 50      右移 50 cm
-    G = up 30         上升 30 cm
-    H = down 30       下降 30 cm
 """
 
 import logging
 import socket
+
+from ssvep_config import PARADIGM_SYMBOLS
 
 logger = logging.getLogger(__name__)
 
 TELLO_IP = "192.168.10.1"
 TELLO_PORT = 8889
 TELLO_ADDRESS = (TELLO_IP, TELLO_PORT)
-
-# SSVEP 第 4 章范式目标符号，与 ssvep_ch4_paradigm.TARGET_SYMBOLS 保持一致。
-# 本模块不反向 import 范式脚本，避免循环依赖。
-PARADIGM_SYMBOLS = list("ABCDEFGH")
 
 TELLO_COMMAND_MAP = {
     "A": "takeoff",
@@ -36,8 +32,6 @@ TELLO_COMMAND_MAP = {
     "D": "back 50",
     "E": "left 50",
     "F": "right 50",
-    "G": "up 30",
-    "H": "down 30",
 }
 
 

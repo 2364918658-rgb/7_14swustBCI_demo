@@ -128,16 +128,21 @@ def test_ch4_paradigm_state_machine_uses_perf_counter():
     win.stimulus_seconds = 2.0
     win.feedback_seconds = 1.0
     win.refresh_rate = 240.0
+    win.stimulus_frames = int(win.stimulus_seconds * win.refresh_rate)
     win.frame_n = -1
     win.phase = "idle"
     win._phase_frame = 0
     win._phase_started_at = 0.0
     win._completed_comparison = None
     win._last_result = None
+    win._trial_results = []
     win.current_target = None
     win.targets = []
-    win.frequencies = [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+    win.frequencies = [8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
     win.analyzer = None
+    win.analysis_worker = None
+    win._analysis_generation = 0
+    win.source = None
     win._pick_next_target = lambda: 1
 
     class _Noop:
