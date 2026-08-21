@@ -206,7 +206,7 @@ def test_target_cell_separates_plain_symbol_from_flicker_block(qapp):
     assert not hasattr(cell.flicker_target, "symbol")
 
 
-def test_target_layout_converts_five_centimetres_and_larger_spacing():
+def test_target_layout_uses_three_point_five_centimetre_blocks_and_keeps_spacing():
     class FakeScreen:
         def physicalDotsPerInchX(self):
             return 100.0
@@ -219,10 +219,10 @@ def test_target_layout_converts_five_centimetres_and_larger_spacing():
 
     layout = target_layout_pixels(FakeScreen())
 
-    assert TARGET_BLOCK_SIZE_CM == pytest.approx(5.0)
+    assert TARGET_BLOCK_SIZE_CM == pytest.approx(3.5)
     assert TARGET_GRID_SPACING_CM == pytest.approx(2.5)
-    assert layout.block_width == 197
-    assert layout.block_height == 197
+    assert layout.block_width == 138
+    assert layout.block_height == 138
     assert layout.horizontal_spacing == 98
     assert layout.vertical_spacing == 98
 
@@ -241,9 +241,9 @@ def test_target_layout_uses_qscreen_units_at_device_ratio_two():
     layout = target_layout_pixels(FakeHighDpiScreen())
 
     # QScreen physical DPI 与 QWidget geometry 均为设备无关单位；DPR 不应
-    # 让 5 cm 在高 DPI 屏上缩成一半。
-    assert layout.block_width == 189
-    assert layout.block_height == 189
+    # 让固定物理尺寸的刺激块在高 DPI 屏上缩成一半。
+    assert layout.block_width == 132
+    assert layout.block_height == 132
 
 
 # ---------------- 2. 帧序号推进与亮度来源 ----------------
@@ -512,12 +512,12 @@ def test_simulated_source_shapes_and_continuity():
 
 
 def test_target_config_uses_integer_frequencies():
-    # 6 目标：8~18 Hz、2 Hz 间隔，符号 A~F
-    assert len(CH4_FREQUENCIES) == 6
+    # 8 目标：8~15 Hz、1 Hz 间隔，符号 A~H
+    assert len(CH4_FREQUENCIES) == 8
     assert CH4_FREQUENCIES[0] == pytest.approx(8.0)
-    assert CH4_FREQUENCIES[-1] == pytest.approx(18.0)
-    assert np.allclose(np.diff(CH4_FREQUENCIES), 2.0)
-    assert TARGET_SYMBOLS == list("ABCDEF")
+    assert CH4_FREQUENCIES[-1] == pytest.approx(15.0)
+    assert np.allclose(np.diff(CH4_FREQUENCIES), 1.0)
+    assert TARGET_SYMBOLS == list("ABCDEFGH")
 
 
 # ---------------- 5. 离线采集模式 ----------------
@@ -633,7 +633,7 @@ def test_fullscreen_button_toggles_and_keeps_top_bar_visible(qapp):
 
 
 def test_target_grid_has_breathing_room(qapp):
-    """2x3 网格居中，并按当前屏幕换算固定物理尺寸与间距。"""
+    """2x4 网格均分整个可用区域，刺激块在各自单元格内居中。"""
     class FakeScreen:
         def physicalDotsPerInchX(self):
             return 100.0
@@ -650,12 +650,19 @@ def test_target_grid_has_breathing_room(qapp):
     window = _make_window(qapp)
     window.apply_physical_target_layout(FakeScreen())
 
-    assert window.target_grid.alignment() & QtCore.AlignmentFlag.AlignCenter
+    assert not (window.target_grid.alignment() & QtCore.AlignmentFlag.AlignCenter)
     assert window.target_grid.horizontalSpacing() == 98
     assert window.target_grid.verticalSpacing() == 98
-    assert len(window.target_cells) == 6
-    assert all(target.width() == 197 for target in window.targets)
-    assert all(target.height() == 197 for target in window.targets)
+    assert [window.target_grid.columnStretch(column) for column in range(4)] == [
+        1,
+        1,
+        1,
+        1,
+    ]
+    assert [window.target_grid.rowStretch(row) for row in range(2)] == [1, 1]
+    assert len(window.target_cells) == 8
+    assert all(target.width() == 138 for target in window.targets)
+    assert all(target.height() == 138 for target in window.targets)
     assert all(
         cell.flicker_target is target
         for cell, target in zip(window.target_cells, window.targets)
@@ -667,10 +674,17 @@ def test_target_grid_has_breathing_room(qapp):
         (0, 0),
         (0, 1),
         (0, 2),
+        (0, 3),
         (1, 0),
         (1, 1),
         (1, 2),
+        (1, 3),
     ]
+    assert all(
+        window.target_grid.itemAt(window.target_grid.indexOf(cell)).alignment()
+        & QtCore.AlignmentFlag.AlignCenter
+        for cell in window.target_cells
+    )
 
 
 def test_show_connects_target_layout_to_window_screen(qapp):
@@ -776,14 +790,14 @@ def test_same_screen_density_change_reapplies_layout_and_stops_trial(qapp):
     screen = MutableScreen()
     window = _make_window(qapp, offline=True)
     window._on_screen_changed(screen)
-    assert window.targets[0].width() == 197
+    assert window.targets[0].width() == 138
 
     window.start()
     screen.dpi = 120.0
     window._on_screen_metrics_changed()
 
     assert window.started is False
-    assert window.targets[0].width() == 236
+    assert window.targets[0].width() == 165
     assert "重新开始" in window.phase_label.text()
 
 

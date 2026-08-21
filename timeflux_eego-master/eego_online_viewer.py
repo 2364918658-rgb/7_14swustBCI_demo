@@ -84,6 +84,7 @@ from eego_source import (
     resolve_channel_indices,
 )
 from ssvep_ch4_paradigm import Ch4ParadigmWindow
+from ssvep_game_paradigms import MazeSSVEPGameWindow
 
 
 # Normalized positions in a head-shaped map. They are for UI selection only;
@@ -2050,6 +2051,7 @@ class EEGRecorder:
         self.error = None
         self.eeglab_error = None
         self.eeglab_events = []
+        self.metadata_lock = threading.RLock()
         self.label_lock = threading.Lock()
         self.current_label = PARADIGM_LABEL_CODES["none"]
         self.samples_enqueued = 0
@@ -2075,7 +2077,9 @@ class EEGRecorder:
                     "name": PARADIGM_LABEL_CHANNEL,
                     "type": "integer_event_label",
                     "codes": {
-                        "0": "rest_or_non_training_phase",
+                        "0": (
+                            "rest_or_non_training_or_unlabeled_self_paced_game_phase"
+                        ),
                         f"{PARADIGM_LABEL_CODES['ssvep_stimulus'] + 1}-"
                         f"{PARADIGM_LABEL_CODES['ssvep_stimulus'] + len(PARADIGM_FREQUENCIES)}":
                             f"SSVEP stimulus target 1-{len(PARADIGM_FREQUENCIES)}",
@@ -2135,6 +2139,24 @@ class EEGRecorder:
         label = paradigm_label_code(event)
         with self.label_lock:
             self.current_label = label
+
+    def update_metadata(self, values):
+        """Merge additional session context and persist ``metadata.json``."""
+        with self.metadata_lock:
+            self.metadata.update(dict(values))
+            self._write_metadata_unlocked()
+
+    def write_json_artifact(self, filename, payload):
+        """Write a JSON artifact inside this recording directory."""
+        safe_name = Path(filename).name
+        if safe_name != filename or not safe_name.lower().endswith(".json"):
+            raise ValueError(f"无效的录制附件文件名: {filename!r}")
+        path = self.output_directory / safe_name
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        temporary.replace(path)
+        return path
 
     def stop(self):
         if self.thread.is_alive():
@@ -2257,6 +2279,10 @@ class EEGRecorder:
                     self.error = str(exc)
 
     def _write_metadata(self):
+        with self.metadata_lock:
+            self._write_metadata_unlocked()
+
+    def _write_metadata_unlocked(self):
         with self.metadata_path.open("w", encoding="utf-8") as stream:
             json.dump(self.metadata, stream, ensure_ascii=False, indent=2)
 
@@ -2359,7 +2385,7 @@ class IntegratedSSVEPParadigmWindow(QWidget):
         for index, frequency in enumerate(self.frequencies):
             target = ParadigmTarget(PARADIGM_SYMBOLS[index], frequency)
             self.targets.append(target)
-            grid.addWidget(target, index // 3, index % 3)
+            grid.addWidget(target, index // 4, index % 4)
         root.addLayout(grid, 1)
 
     def start_experiment(self):
@@ -2687,6 +2713,32 @@ class ParadigmRecordingController:
             self._viewer._start_recording()
         self._sync_button()
 
+    def configure_paradigm(self, metadata):
+        """Attach paradigm context before or during a shared recording."""
+        values = dict(metadata)
+        if self._viewer.recording_context is not None:
+            self._viewer.recording_context.update(values)
+        if self._viewer.recorder is not None:
+            self._viewer.recorder.update_metadata(values)
+
+    def clear_paradigm(self):
+        if self._viewer.recording_context is not None:
+            self._viewer.recording_context.pop("paradigm", None)
+            self._viewer.recording_context.pop("game_summary", None)
+
+    def write_game_log(self, payload):
+        recorder = self._viewer.recorder
+        if recorder is None:
+            return None
+        path = recorder.write_json_artifact("game_log.json", payload)
+        recorder.update_metadata(
+            {
+                "game_log_file": path.name,
+                "game_summary": {"rounds": list(payload.get("rounds", []))},
+            }
+        )
+        return path
+
     def stop_recording(self):
         if self.is_recording():
             self._viewer._stop_recording(notify=True, choose_destination=True)
@@ -2900,7 +2952,7 @@ class ViewerPage(QWidget):
 
         self.paradigm_button = QPushButton("SSVEP 范式")
         self.paradigm_button.setToolTip(
-            "使用当前采集连接启动第4章采样正弦编码范式（8 目标闭环）"
+            "选择经典 SSVEP 范式或迷宫寻路"
         )
         self.paradigm_button.clicked.connect(self._launch_ssvep_paradigm)
 
@@ -3180,7 +3232,7 @@ class ViewerPage(QWidget):
         self.paradigm_button.setToolTip(
             "离线采集模式启动范式时不运行识别算法，仅记录标签"
             if offline
-            else "使用当前采集连接启动第4章采样正弦编码范式（8 目标闭环）"
+            else "使用当前采集连接启动经典 SSVEP 范式（8 目标闭环）"
         )
 
     def stop(self, prompt_for_export=True):
@@ -3620,6 +3672,28 @@ class ViewerPage(QWidget):
             self.paradigm_window.raise_()
             return
 
+        chooser = QMessageBox(self)
+        chooser.setWindowTitle("选择 SSVEP 范式")
+        chooser.setText("请选择要启动的 SSVEP 范式")
+        ch4_button = chooser.addButton(
+            "经典范式", QMessageBox.ButtonRole.ActionRole
+        )
+        maze_button = chooser.addButton(
+            "迷宫寻路", QMessageBox.ButtonRole.ActionRole
+        )
+        chooser.addButton(QMessageBox.StandardButton.Cancel)
+        chooser.exec()
+        selected = chooser.clickedButton()
+        if selected is ch4_button:
+            self._launch_ssvep_variant("ch4")
+        elif selected is maze_button:
+            self._launch_ssvep_variant("maze")
+
+    def _launch_ssvep_variant(self, variant):
+        """Launch one SSVEP window while sharing the viewer acquisition."""
+        if variant not in {"ch4", "maze"}:
+            raise ValueError(f"未知 SSVEP 范式: {variant!r}")
+
         # 宿主模式（ADR: docs/adr/0001）：范式吃 viewer 采集流的数据分接，
         # 不自己开设备；范式窗口自带分析器，viewer 实时分析暂停，
         # 范式窗口关闭后自动恢复
@@ -3636,15 +3710,21 @@ class ViewerPage(QWidget):
         recording_controller = ParadigmRecordingController(self)
 
         try:
-            window = Ch4ParadigmWindow(
-                sampling_rate=int(self.canvas.sampling_rate),
-                reference_range=int(self.current_reference_range),
-                external_source=tap,
-                external_simulated=bool(self.current_simulate),
-                offline=self.offline_mode,
-                recording_controller=recording_controller,
-                backend=self.algorithm_backend,
-            )
+            common = {
+                "sampling_rate": int(self.canvas.sampling_rate),
+                "external_source": tap,
+                "external_simulated": bool(self.current_simulate),
+                "recording_controller": recording_controller,
+                "backend": self.algorithm_backend,
+            }
+            if variant == "ch4":
+                window = Ch4ParadigmWindow(
+                    reference_range=int(self.current_reference_range),
+                    offline=self.offline_mode,
+                    **common,
+                )
+            elif variant == "maze":
+                window = MazeSSVEPGameWindow(**common)
         except Exception as exc:
             # 构造失败（如刷新率实测异常）：恢复 viewer 分析，不留半开状态
             self.acquisition_worker.data_ready.disconnect(tap.push)
@@ -3698,6 +3778,7 @@ class ViewerPage(QWidget):
             except TypeError:
                 pass
         self.paradigm_tap = None
+        ParadigmRecordingController(self).clear_paradigm()
         self.ssvep_label.setText("SSVEP: --")
         if self.acquisition_worker is None:
             return

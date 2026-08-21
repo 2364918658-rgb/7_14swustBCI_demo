@@ -27,11 +27,11 @@ def test_120hz_refresh_rate_accepted(app):
     assert window.refresh_rate == 120.0
     # 刷新率合法范围包含 120 Hz；整数频率表可在 120 Hz 下运行
     # （采样正弦编码允许非整数帧/周期，因此不要求每个频率都整除刷新率）
-    assert len(window.frequencies) == 6
+    assert len(window.frequencies) == 8
     assert window.frequencies[0] == 8.0
-    assert window.frequencies[-1] == 18.0
+    assert window.frequencies[-1] == 15.0
 
 
-def test_integer_frequencies_match_8_to_18_at_2_hz_intervals(app):
+def test_integer_frequencies_match_8_to_15_at_1_hz_intervals(app):
     window = Ch4ParadigmWindow(refresh_rate=120)
-    np.testing.assert_array_equal(window.frequencies, np.arange(8.0, 20.0, 2.0))
+    np.testing.assert_array_equal(window.frequencies, np.arange(8.0, 16.0, 1.0))

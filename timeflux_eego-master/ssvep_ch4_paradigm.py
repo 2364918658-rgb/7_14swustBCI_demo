@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""采样正弦编码 SSVEP 在线闭环范式（陈小刚论文第 4 章复现，工单 ch4-04）。
+"""经典采样正弦编码 SSVEP 在线闭环范式。
 
 与旧脚本 ``ssvep_paradigm_online(1).py``（整数频率、墙钟驱动）并行存在，
 本脚本是一个全新的范式，不改动旧流程：
 
-1. 6 个刺激目标：频率 8~18 Hz、2 Hz 间隔，相位统一为 0，符号 A~F；
+1. 8 个刺激目标：频率 8~15 Hz、1 Hz 间隔，相位统一为 0，符号 A~H；
 2. 亮度逐帧由 ``metabci.brainstim.sampled_sinusoid`` 生成器给出：
    stim(f, φ, n) = 0.5 * [1 + sin(2πf·n/R + φ)]。
    帧序号 n 从刺激段开始计数（首帧 n=0），由刺激开始后的真实经过时间
@@ -93,7 +93,7 @@ from ssvep_config import CH4_FREQUENCIES, PARADIGM_SYMBOLS  # noqa: E402
 
 SSVEP_CHANNELS = ["PZ", "PO5", "PO3", "POZ", "PO4", "PO6", "O1", "OZ", "O2"]
 
-# 6 目标刺激频率：8~18 Hz，2 Hz 间隔，相位统一 0
+# 8 目标刺激频率：8~15 Hz，1 Hz 间隔，相位统一 0
 # CH4_FREQUENCIES / PARADIGM_SYMBOLS 来自 ssvep_config
 TARGET_PHASE = 0.0
 # PARADIGM_LABEL_NONE / SSVEP_LABEL_BASE 来自 paradigm_labels
@@ -103,10 +103,11 @@ STIMULUS_GRAY_MIN = 30
 STIMULUS_GRAY_MAX = 230
 IDLE_GRAY = 70
 
-# 刺激块使用物理尺寸；网格间距是用户确认的可调工程默认值，不是论文最优值。
-TARGET_BLOCK_SIZE_CM = 5.0
+# 刺激块固定为 3.5 cm × 3.5 cm；网格间距是用户确认的可调工程默认值，
+# 不是论文最优值。
+TARGET_BLOCK_SIZE_CM = 3.5
 TARGET_GRID_SPACING_CM = 2.5
-TARGET_GRID_COLUMNS = 3
+TARGET_GRID_COLUMNS = 4
 TARGET_SYMBOL_COLOR = "#f8fafc"
 UI_FONT_FAMILY = "Microsoft YaHei"
 COMPARISON_HISTORY_COLUMNS = 11
@@ -164,9 +165,9 @@ def physical_length_to_logical_pixels(
 
 
 def target_layout_pixels(screen):
-    """按 ``screen`` 的物理 DPI 计算 5 cm 刺激块和可调网格间距。"""
+    """按 ``screen`` 的物理 DPI 计算刺激块和可调网格间距。"""
     if screen is None:
-        raise RuntimeError("无法获取屏幕对象，不能保证刺激块为 5 cm × 5 cm")
+        raise RuntimeError("无法获取屏幕对象，不能保证刺激块的物理尺寸")
 
     device_pixel_ratio = float(screen.devicePixelRatio())
     logical_dpi_x = float(screen.physicalDotsPerInchX())
@@ -176,7 +177,7 @@ def target_layout_pixels(screen):
         screen_name = screen.name() if hasattr(screen, "name") else "未知屏幕"
         raise RuntimeError(
             f"屏幕 {screen_name} 未提供有效物理 DPI，"
-            "不能把刺激块可靠换算为 5 cm；请检查显示器 EDID/缩放设置。"
+            "不能可靠换算刺激块尺寸；请检查显示器 EDID/缩放设置。"
         )
 
     # Qt 文档规定 QScreen.physicalDotsPerInchX/Y 以设备无关点表示；先乘
@@ -495,7 +496,7 @@ class Ch4ParadigmWindow(QWidget):
       参数控件置灰只读；external_simulated=True 时挂"识别率无意义"提示。
     """
 
-    # 范式事件（{"event": 阶段, "target": 1~6, "frequency_hz": float}，
+    # 范式事件（{"event": 阶段, "target": 1~8, "frequency_hz": float}，
     # 以及 {"event": "trial_result", ...}），供宿主写入 paradigm_label
     event_occurred = pyqtSignal(object)
     window_closed = pyqtSignal()
@@ -526,7 +527,7 @@ class Ch4ParadigmWindow(QWidget):
         recording_controller=None,
     ):
         super().__init__()
-        self.setWindowTitle("SSVEP 第4章 采样正弦编码范式")
+        self.setWindowTitle("SSVEP 经典范式")
         self.resize(1280, 820)
 
         self.sampling_rate = int(sampling_rate)
@@ -587,7 +588,7 @@ class Ch4ParadigmWindow(QWidget):
         self._analysis_generation = 0
         self._analysis_finalize_timed_out = False
         self.started = False
-        self.current_target = None  # 1~6
+        self.current_target = None  # 1~8
         self.total_trials = 0
         self.correct_trials = 0
         self.phase = "idle"
@@ -782,15 +783,24 @@ class Ch4ParadigmWindow(QWidget):
 
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.target_grid = grid
         columns = TARGET_GRID_COLUMNS
+        rows = int(math.ceil(len(self.frequencies) / columns))
+        for column in range(columns):
+            grid.setColumnStretch(column, 1)
+        for row in range(rows):
+            grid.setRowStretch(row, 1)
         for index, frequency in enumerate(self.frequencies):
             cell = Ch4TargetCell(TARGET_SYMBOLS[index], frequency)
             target = cell.flicker_target
             self.target_cells.append(cell)
             self.targets.append(target)
-            grid.addWidget(cell, index // columns, index % columns)
+            grid.addWidget(
+                cell,
+                index // columns,
+                index % columns,
+                alignment=Qt.AlignmentFlag.AlignCenter,
+            )
         root.addLayout(grid, 1)
         self._on_screen_changed(QGuiApplication.primaryScreen())
 
@@ -799,7 +809,7 @@ class Ch4ParadigmWindow(QWidget):
         self._windowed_size = QSize(self.size())
 
     def apply_physical_target_layout(self, screen):
-        """按窗口当前屏幕重算 5 cm 刺激块与物理网格间距。"""
+        """按窗口当前屏幕重算刺激块与物理网格间距。"""
         layout = target_layout_pixels(screen)
         self.target_grid.setHorizontalSpacing(layout.horizontal_spacing)
         self.target_grid.setVerticalSpacing(layout.vertical_spacing)
@@ -839,7 +849,7 @@ class Ch4ParadigmWindow(QWidget):
             or minimum.height() > available.height()
         ):
             raise RuntimeError(
-                "屏幕可用区域无法完整容纳 5 cm 刺激块和目标间距"
+                "屏幕可用区域无法完整容纳刺激块和目标间距"
             )
 
         desired = self.sizeHint().expandedTo(minimum)
@@ -1068,7 +1078,7 @@ class Ch4ParadigmWindow(QWidget):
             return
         if not self.physical_layout_valid:
             self.phase_label.setText(
-                "显示器物理尺寸不可用，不能保证 5 cm 刺激块；无法开始"
+                "显示器物理尺寸不可用，不能保证刺激块尺寸；无法开始"
             )
             return
 
@@ -1494,7 +1504,7 @@ class Ch4ParadigmWindow(QWidget):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="采样正弦编码 SSVEP 在线闭环范式（陈小刚论文第 4 章）。"
+        description="经典采样正弦编码 SSVEP 在线闭环范式。"
     )
     parser.add_argument("--sampling-rate", type=int, default=1000)
     parser.add_argument("--reference-range", type=int, default=1, choices=[1, 4, 8])
